@@ -689,6 +689,189 @@ public sealed class GameStateTests
         Assert.Equal(0, fixture.Notifier.GameSnapshotCalls);
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task InternalNpcCombat_RejectsMissingOrClosedRoomBeforeMutation(bool begin, bool removeRoom)
+    {
+        var fixture = await CreateCombatDamageGameAsync([]);
+        var started = await StartCombatAsync(
+            fixture.Coordinator, fixture.Room.RoomId, fixture.HostId, 1,
+            [fixture.HostCharacterId], [Opponent("Cultist", 90)]);
+        Assert.True(started.IsSuccess);
+        Assert.True(fixture.RoomStore.TryGet(fixture.Room.RoomId, out var room));
+        if (removeRoom)
+        {
+            Assert.True(fixture.RoomStore.TryRemove(room!.RoomId, out _));
+        }
+        else
+        {
+            Assert.True(fixture.RoomStore.TryReplace(room!, new RoomSession(
+                room!.RoomId, room.HostPlayerId, room.MaxPlayers, RoomStatus.Closed,
+                room.Revision + 1, room.CreatedAt, room.Players, room.AiConfiguration)));
+        }
+        var before = GetRequiredState(fixture.StateStore, fixture.Room.RoomId);
+        var replacements = fixture.StateStore.ReplacementAttempts;
+        fixture.Notifier.Reset();
+
+        var result = begin
+            ? await BeginNpcOpposedExchangeAsync(fixture.Coordinator, before.RoomId, before.Revision, "opponent:0", $"character:{fixture.HostCharacterId}")
+            : await PassNpcCombatTurnAsync(fixture.Coordinator, before.RoomId, before.Revision, "opponent:0");
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(removeRoom ? GameErrorCode.RoomNotFound : GameErrorCode.RoomClosed, result.ErrorCode);
+        Assert.Same(before, GetRequiredState(fixture.StateStore, before.RoomId));
+        Assert.Equal(replacements, fixture.StateStore.ReplacementAttempts);
+        Assert.Equal(0, fixture.Notifier.GameSnapshotCalls);
+        Assert.Equal(0, fixture.DiceRoller.PercentileCalls);
+    }
+
+    [Theory]
+    [InlineData(true, "empty")]
+    [InlineData(true, "undefined")]
+    [InlineData(true, "mixed")]
+    [InlineData(false, "empty")]
+    [InlineData(false, "undefined")]
+    [InlineData(false, "mixed")]
+    public async Task InternalNpcCombat_RejectsInvalidDefenderResponsesBeforeMutation(bool begin, string responseCase)
+    {
+        var fixture = await CreateCombatDamageGameAsync([]);
+        var started = await StartCombatAsync(
+            fixture.Coordinator, fixture.Room.RoomId, fixture.HostId, 1,
+            [fixture.HostCharacterId], [Opponent("Cultist", 90)]);
+        Assert.True(started.IsSuccess);
+        var target = started.State!.Combat!.Participants.Single(participant => participant.CharacterId == fixture.HostCharacterId);
+        CombatResponse[] responses = responseCase switch
+        {
+            "empty" => [],
+            "undefined" => [(CombatResponse)99],
+            _ => [CombatResponse.Dodge, (CombatResponse)99]
+        };
+        ReplaceCombatParticipant(fixture.StateStore, fixture.Room.RoomId, target.ParticipantId.Value, target with { AvailableResponses = responses });
+        var before = GetRequiredState(fixture.StateStore, fixture.Room.RoomId);
+        var replacements = fixture.StateStore.ReplacementAttempts;
+        fixture.Notifier.Reset();
+
+        await Assert.ThrowsAsync<NpcCombatContinuationInvariantException>(async () =>
+        {
+            if (begin)
+            {
+                await BeginNpcOpposedExchangeAsync(fixture.Coordinator, before.RoomId, before.Revision, "opponent:0", target.ParticipantId.Value);
+            }
+            else
+            {
+                await PassNpcCombatTurnAsync(fixture.Coordinator, before.RoomId, before.Revision, "opponent:0");
+            }
+        });
+
+        Assert.Same(before, GetRequiredState(fixture.StateStore, before.RoomId));
+        Assert.Null(before.Combat!.PendingExchange);
+        Assert.Equal(replacements, fixture.StateStore.ReplacementAttempts);
+        Assert.Equal(0, fixture.Notifier.GameSnapshotCalls);
+        Assert.Equal(0, fixture.DiceRoller.PercentileCalls);
+    }
+
+    [Theory]
+    [InlineData(true, "duplicate-character-rows")]
+    [InlineData(false, "duplicate-character-rows")]
+    [InlineData(true, "duplicate-character-mapping")]
+    [InlineData(false, "duplicate-character-mapping")]
+    [InlineData(true, "owner-mismatch")]
+    [InlineData(false, "owner-mismatch")]
+    [InlineData(true, "missing-character")]
+    [InlineData(false, "missing-character")]
+    [InlineData(true, "duplicate-order")]
+    [InlineData(false, "duplicate-order")]
+    [InlineData(true, "missing-current")]
+    [InlineData(false, "missing-current")]
+    [InlineData(true, "invalid-turn-index")]
+    [InlineData(false, "invalid-turn-index")]
+    public async Task InternalNpcCombat_RejectsCorruptCanonicalIdentityBeforeMutation(bool begin, string corruption)
+    {
+        var fixture = await CreateCombatDamageGameAsync([]);
+        var started = await StartCombatAsync(
+            fixture.Coordinator, fixture.Room.RoomId, fixture.HostId, 1,
+            [fixture.HostCharacterId], [Opponent("Cultist", 90)]);
+        Assert.True(started.IsSuccess);
+        var state = started.State!;
+        var session = state.Combat!;
+        var target = session.Participants.Single(participant => participant.CharacterId == fixture.HostCharacterId);
+        var characters = state.Characters;
+        switch (corruption)
+        {
+            case "duplicate-character-rows":
+                characters = characters.Append(characters.Single(character => character.CharacterId == fixture.HostCharacterId)).ToArray();
+                break;
+            case "duplicate-character-mapping":
+                var alias = target with { ParticipantId = new CombatParticipantId("character:alias") };
+                session = session with { Order = session.Order.Append(alias.ParticipantId).ToArray(), Participants = session.Participants.Append(alias).ToArray() };
+                break;
+            case "owner-mismatch":
+                session = session with { Participants = session.Participants.Select(participant => participant == target ? participant with { OwnerPlayerId = fixture.MemberId } : participant).ToArray() };
+                break;
+            case "missing-character":
+                characters = characters.Where(character => character.CharacterId != fixture.HostCharacterId).ToArray();
+                break;
+            case "duplicate-order":
+                session = session with { Order = session.Order.Append(session.Order[0]).ToArray() };
+                break;
+            case "missing-current":
+                session = session with { Participants = session.Participants.Where(participant => participant.ParticipantId != session.Order[session.TurnIndex]).ToArray() };
+                break;
+            case "invalid-turn-index":
+                session = session with { TurnIndex = session.Order.Count };
+                break;
+        }
+        var before = new MultiplayerGameState(state.RoomId, state.Revision, state.Status, state.CreatedAt, characters, state.LastCheck, session);
+        Assert.True(fixture.StateStore.TryReplace(state, before));
+        var replacements = fixture.StateStore.ReplacementAttempts;
+        fixture.Notifier.Reset();
+
+        await Assert.ThrowsAsync<NpcCombatContinuationInvariantException>(async () =>
+        {
+            if (begin)
+            {
+                await BeginNpcOpposedExchangeAsync(fixture.Coordinator, before.RoomId, before.Revision, "opponent:0", target.ParticipantId.Value);
+            }
+            else
+            {
+                await PassNpcCombatTurnAsync(fixture.Coordinator, before.RoomId, before.Revision, "opponent:0");
+            }
+        });
+
+        Assert.Same(before, GetRequiredState(fixture.StateStore, before.RoomId));
+        Assert.Equal(replacements, fixture.StateStore.ReplacementAttempts);
+        Assert.Equal(0, fixture.Notifier.GameSnapshotCalls);
+        Assert.Equal(0, fixture.DiceRoller.PercentileCalls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InternalNpcCombat_UnknownRequestedActorRemainsAnOrdinaryRejection(bool begin)
+    {
+        var fixture = await CreateCombatDamageGameAsync([]);
+        var started = await StartCombatAsync(
+            fixture.Coordinator, fixture.Room.RoomId, fixture.HostId, 1,
+            [fixture.HostCharacterId], [Opponent("Cultist", 90)]);
+        Assert.True(started.IsSuccess);
+        var before = started.State!;
+        var replacements = fixture.StateStore.ReplacementAttempts;
+        fixture.Notifier.Reset();
+
+        var result = begin
+            ? await BeginNpcOpposedExchangeAsync(fixture.Coordinator, before.RoomId, before.Revision, "unknown", $"character:{fixture.HostCharacterId}")
+            : await PassNpcCombatTurnAsync(fixture.Coordinator, before.RoomId, before.Revision, "unknown");
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(GameErrorCode.InvalidParticipant, result.ErrorCode);
+        Assert.Same(before, GetRequiredState(fixture.StateStore, before.RoomId));
+        Assert.Equal(replacements, fixture.StateStore.ReplacementAttempts);
+        Assert.Equal(0, fixture.Notifier.GameSnapshotCalls);
+    }
+
     [Fact]
     public void InternalNpcCombat_ExecutorUsesTheCanonicalGameCoordinatorSingleton()
     {
@@ -3044,7 +3227,8 @@ public sealed class GameStateTests
             diceRoller,
             stateStore,
             hpDamageEngine,
-            notifier);
+            notifier,
+            roomStore);
     }
 
     private sealed record HealthGameFixture(
@@ -3075,7 +3259,8 @@ public sealed class GameStateTests
         CountingDiceRoller DiceRoller,
         ControlledGameStateStore StateStore,
         TrackingHpDamageEngine HpDamageEngine,
-        TrackingGameRealtimeNotifier Notifier);
+        TrackingGameRealtimeNotifier Notifier,
+        InMemoryRoomStore RoomStore);
 
     private static void ReplaceCharacterOwner(CombatGameFixture fixture, Guid characterId, Guid ownerPlayerId)
     {

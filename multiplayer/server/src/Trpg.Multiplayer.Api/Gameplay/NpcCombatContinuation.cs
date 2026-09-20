@@ -4,6 +4,26 @@ internal static class CombatContinuationStateValidator
 {
     internal static ValidatedNpcCombatTurn ValidateNpcTurn(MultiplayerGameState state)
     {
+        var participantsById = ValidateActiveStructure(state);
+        var session = state.Combat!;
+        var currentNpc = participantsById[session.Order[session.TurnIndex].Value];
+        EnsureNpcShape(currentNpc, "current actor");
+
+        var legalTargets = session.Order
+            .Select(participantId => participantsById[participantId.Value])
+            .Where(participant => participant.Active)
+            .Where(participant => participant.Side != currentNpc.Side)
+            .Where(participant => participant.Kind == "investigator")
+            .ToArray();
+
+        return new ValidatedNpcCombatTurn(state, session, currentNpc, legalTargets);
+    }
+
+    internal static IReadOnlyDictionary<string, CombatParticipantState> ValidateActiveStructure(MultiplayerGameState state)
+    {
+        // 修改时间：2026-09-17 17:52:51
+        // 修改说明：复用活动战斗结构、调查员唯一映射及防御响应校验，阻止损坏状态进入 NPC 提交。
+        // 修改原因：避免提交无法回应的交换，以及字符重复导致非专用异常；不改变玩家转换或合法 NPC 规则。
         ArgumentNullException.ThrowIfNull(state);
 
         var session = state.Combat
@@ -22,31 +42,13 @@ internal static class CombatContinuationStateValidator
         var participantsById = session.Participants.ToDictionary(participant => participant.ParticipantId.Value, StringComparer.Ordinal);
         ValidateParticipantShapes(state, session, participantsById);
 
-        var currentNpcId = session.Order[session.TurnIndex].Value;
-        var currentNpc = participantsById[currentNpcId];
-        EnsureNpcShape(currentNpc, "current actor");
-        if (!currentNpc.Active)
+        var currentActor = participantsById[session.Order[session.TurnIndex].Value];
+        if (!currentActor.Active)
         {
-            throw new NpcCombatContinuationInvariantException("Canonical current NPC actor is inactive.");
+            throw new NpcCombatContinuationInvariantException("Canonical current Combat actor is inactive.");
         }
 
-        var legalTargets = session.Order
-            .Select(participantId => participantsById[participantId.Value])
-            .Where(participant => participant.Active)
-            .Where(participant => participant.Side != currentNpc.Side)
-            .Where(participant => participant.Kind == "investigator")
-            .ToArray();
-
-        foreach (var target in legalTargets)
-        {
-            EnsureInvestigatorShape(target, "NPC target");
-            if (target.Side == currentNpc.Side)
-            {
-                throw new NpcCombatContinuationInvariantException("Canonical NPC target has an inconsistent side relation.");
-            }
-        }
-
-        return new ValidatedNpcCombatTurn(state, session, currentNpc, legalTargets);
+        return participantsById;
     }
 
     private static void ValidateOrder(CombatSession session)
@@ -74,6 +76,7 @@ internal static class CombatContinuationStateValidator
         CombatSession session,
         IReadOnlyDictionary<string, CombatParticipantState> participantsById)
     {
+        var investigatorCharacterIds = new HashSet<Guid>();
         foreach (var participantId in session.Order)
         {
             var participant = participantsById[participantId.Value];
@@ -89,10 +92,15 @@ internal static class CombatContinuationStateValidator
             }
 
             EnsureInvestigatorShape(participant, "Combat participant");
-            var canonicalCharacter = state.Characters.SingleOrDefault(character => character.CharacterId == participant.CharacterId);
-            if (canonicalCharacter is null || canonicalCharacter.OwnerPlayerId != participant.OwnerPlayerId)
+            var canonicalCharacters = state.Characters
+                .Where(character => character.CharacterId == participant.CharacterId)
+                .Take(2)
+                .ToArray();
+            if (!investigatorCharacterIds.Add(participant.CharacterId!.Value)
+                || canonicalCharacters.Length != 1
+                || canonicalCharacters[0].OwnerPlayerId != participant.OwnerPlayerId)
             {
-                throw new NpcCombatContinuationInvariantException("Canonical investigator owner or character identity is inconsistent.");
+                throw new NpcCombatContinuationInvariantException("Canonical investigator owner or unique character identity is inconsistent.");
             }
         }
 
@@ -115,6 +123,12 @@ internal static class CombatContinuationStateValidator
         if (participant.Kind != "investigator" || participant.Side != "investigator" || participant.CharacterId is null || participant.OwnerPlayerId is null)
         {
             throw new NpcCombatContinuationInvariantException($"Canonical {role} has an invalid investigator shape.");
+        }
+
+        if (participant.AvailableResponses is not { Count: > 0 }
+            || participant.AvailableResponses.Any(response => !Enum.IsDefined(response)))
+        {
+            throw new NpcCombatContinuationInvariantException($"Canonical {role} has invalid defender responses.");
         }
     }
 }

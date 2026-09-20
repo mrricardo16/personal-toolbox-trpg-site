@@ -4,7 +4,7 @@
 
 Approved after continuation/executor boundary review.
 
-The implementation plan is documented separately. Implementation has not started.
+The implementation plan is documented separately. Tasks 1–4 are implemented; their NPC boundary correction was validated locally on 2026-09-17 and passed a 103-case compatibility rerun on 2026-09-20. Tasks 5–10 remain unimplemented, including production continuation and its API exception mapping. This design does not itself authorize subsequent implementation or publishing.
 
 **Date:** 2026-09-09
 
@@ -14,7 +14,7 @@ The implementation plan is documented separately. Implementation has not started
 
 ## Goal
 
-Define the smallest server-internal application boundary that advances an already-active Combat session when its canonical current actor is an NPC. The selected design is deterministic: the NPC attacks the first legal active opposing investigator in stable canonical Combat order, or uses the existing canonical Pass transition when no legal melee target exists.
+Define the smallest server-internal application boundary that advances an already-active Combat session when its canonical current actor is an NPC. Under current validated two-side melee rules, the NPC attacks the first legal active opposing investigator in stable canonical Combat order and stops at human pending response after one Begin. The canonical NPC Pass seam is retained for direct lower-layer coverage and separately approved future eligibility rules; it is not a current runtime alternative.
 
 The driver selects only a narrow action intent and target. Existing Phase 2F/2G transitions remain the sole authority for exchange identity, dice, opposed results, outnumbered, defender response, damage, HP/vitality, defeat, turn/round advancement, dying checks, and Combat termination.
 
@@ -27,6 +27,8 @@ The governing principles remain:
 - Existing Combat engines own canonical adjudication.
 
 ## Current Combat Gap
+
+This section records the pre-Phase-2I audited baseline. Tasks 1–4 subsequently added the shared cores, NPC executor, and selector; production continuation remains absent.
 
 Phase 2H can advance player-owned investigator turns through three public intents. It can also resolve an NPC defender using the opponent's private snapshotted `NpcResponsePolicy`. It does not drive an NPC when an unowned opponent becomes the current actor.
 
@@ -45,7 +47,7 @@ The server has internal Begin and Pass transitions, but both commands require a 
 
 Phase 2I design covers:
 
-- deterministic NPC Attack-versus-Pass selection for an already-active Combat session;
+- deterministic NPC Attack selection for an already-active Combat session, plus a dormant lower-layer Pass seam;
 - stable legal investigator target selection from private canonical state;
 - a dedicated application-layer continuation coordinator;
 - narrow internal NPC Begin and Pass execution seams without player impersonation;
@@ -192,7 +194,7 @@ committed State
 → select deterministic action
 ```
 
-The selected target must exist exactly once, occur in canonical `Order` where required by the canonical Begin rule, be active and on the opposing side, have `Kind = "investigator"`, and have non-null `CharacterId` and `OwnerPlayerId`. It must also have valid defender response capability and satisfy all existing pending/revision requirements. The selector considers only structurally valid targets.
+The selected target must exist exactly once, occur in canonical `Order` where required by the canonical Begin rule, be active and on the opposing side, have `Kind = "investigator"`, and have non-null `CharacterId` and `OwnerPlayerId`. Each investigator maps to exactly one canonical character row with the same owner, and no two participants map to the same character. Its defender responses must be nonempty and contain only defined `CombatResponse` values. It must satisfy all existing pending/revision requirements. The selector considers only structurally valid targets.
 
 Missing or duplicate participants, an invalid active `TurnIndex`, malformed current actor identity, opponent identity carrying a character or owner, side/kind contradictions, structurally invalid required investigator data, an active session with no active investigator after side-defeat termination should have occurred, or inconsistent target relations are canonical corruption. They produce `NpcCombatContinuationInvariantException` (or the finalized dedicated equivalent) before mutation. They are never reclassified as an empty legal action set.
 
@@ -201,10 +203,10 @@ Missing or duplicate participants, an invalid active `TurnIndex`, malformed curr
 After structural validation succeeds, the initial policy is uniform and deterministic:
 
 ```text
-if at least one legal melee target exists:
-    MeleeAttack(first legal target)
-else:
-    canonical Pass
+validated current-rule NPC turn:
+    MeleeAttack(first legal target) → human PendingExchange → STOP
+retained lower-layer seam:
+    Pass (not reachable from a current validated runtime turn)
 ```
 
 Pass does not end Combat or invent a target. It reuses `PassCombatTurn`, preserving action counts, stable active scanning, round wrap, and dying scheduling. It is available only for a genuinely valid empty legal-action condition under canonical rules, deterministic future policy extension, and direct coverage of the trusted NPC Pass seam. It is not a repair mechanism for malformed state. Under the current two-side non-impaling melee rules, an active NPC with an active opposing investigator normally attacks and stops at human `PendingExchange`. The driver never calls `EndCombat`; existing damage/turn rules remain responsible for canonical termination.
@@ -227,6 +229,8 @@ No `NpcAttackerPolicy` is added to the Combat snapshot in Phase 2I. `NpcResponse
 The selected order is the Combat session's snapshotted `Order`, not current connection order, room join order, dictionary enumeration, participant label, or client projection order.
 
 ## Internal Begin Support Audit
+
+The following limitation describes the original baseline; Tasks 1–3 implemented the specified authority/core split and narrow NPC executor.
 
 Current Begin cannot represent a trusted NPC attacker without a real player identity:
 
@@ -270,7 +274,7 @@ The exact names are implementation details for later review, but the authority s
 - canonical revalidation of active/current/unowned opponent identity, pending gates, target legality, and revision before mutation; and
 - reuse of the existing Begin/Pass core transition behavior after that distinct authority validation.
 
-The NPC executor independently validates room/game existence, active Combat, exact revision, absence of pending damage and `PendingExchange`, a valid `TurnIndex`, `NpcParticipantId == Order[TurnIndex]`, unique participant identity, and an active current participant with `Kind = "opponent"`, `Side = "opponent"`, null `CharacterId`, and null `OwnerPlayerId`. Begin additionally validates the exact legal opposing investigator target and its response capability.
+The NPC executor independently validates room/game existence, an open room, active Combat, exact revision, absence of pending damage and `PendingExchange`, a valid `TurnIndex`, `NpcParticipantId == Order[TurnIndex]`, unique order/participant/character mappings, and an active current participant with `Kind = "opponent"`, `Side = "opponent"`, null `CharacterId`, and null `OwnerPlayerId`. Begin additionally validates the exact legal opposing investigator target and its response capability. An unknown requested ID in a valid state is an ordinary rejection; a missing canonical current participant, duplicate identity/order, owner mismatch, or invalid investigator response data is a dedicated invariant before mutation. Player entry points retain their existing authorization and error ordering.
 
 Because current Begin/Pass core methods contain player/Host authorization inline, future implementation must separate authority validation from shared private canonical validation/mutation helpers. The existing player/Host entry point performs its current authorization before calling the helper; the new NPC entry point performs exact unowned-current-opponent authorization before calling the same helper. The full mechanics must not be duplicated and player authorization must not be weakened. The design forbids a Host `PlayerId`, `Guid.Empty` sentinel, nullable trusted player, `trusted = true`, reflection, or any public caller-controlled authority flag.
 
@@ -304,19 +308,19 @@ The selected flow is iterative, not recursive. It begins from the latest committ
 ```text
 player transition returns State
 → ContinueAsync(State)
-→ stop condition check
+→ pending-damage gate; validate active structure and any human pending relation
 → if NPC, execute one canonical action with State.Revision
 → receive newly committed State
-→ repeat within bound
+→ validate returned state; current-rule Begin stops at human pending
 ```
 
-Synchronous continuation adds latency proportional to the bounded consecutive NPC segment but performs no AI or network call. Current participant count is capped by the canonical Combat start limit, so this remains appropriate for the in-memory single-process phase.
+The current runtime policy adds at most one NPC Begin and its existing publication per continuation. Selection makes no AI or network call; the canonical wrapper retains realtime publication. The iterative bound remains a defensive contract, not evidence that a current runtime Pass chain exists.
 
 The application-only return value should describe orchestration, not duplicate the Combat state machine. A narrow outcome may distinguish `NoChange`, `WaitingForPlayerResponse`, `CombatEnded`, and `Advanced`, always paired internally with the latest committed state. Consistency failures use the dedicated exception/error boundary rather than a second canonical status enum.
 
 ## Consecutive NPC Turns
 
-The coordinator drives continuously until it reaches a human-input boundary, pending state, Combat end, or failure. One external player intent may therefore cause several independently committed NPC revisions.
+The coordinator examines the latest committed state until it reaches a validated human-input boundary, pending state, Combat end, or failure. Under current rules it commits at most one NPC Begin per invocation.
 
 For an order such as:
 
@@ -324,11 +328,11 @@ For an order such as:
 Player A → NPC 1 → NPC 2 → Player B
 ```
 
-the coordinator may Pass NPC 1 when it has no legal target, inspect the returned state, then drive NPC 2. If NPC 2 attacks Player B, Begin commits a pending human exchange and continuation stops immediately. It does not require a second external trigger between consecutive NPCs.
+NPC 1 attacks the first legal investigator and continuation stops at that defender's pending response. Only after the human Respond and any exact Damage transition may a subsequent continuation drive NPC 2 from the newest returned state.
 
-Under the initial uniform two-side melee policy, a healthy active investigator is legal to every active opponent, so the first normal NPC turn attacks and stops at pending response. Multi-NPC continuation mainly protects no-target, repaired, malformed, and future policy/eligibility states. The loop contract is still required now so it never relies on a client to wake the next unowned actor.
+An NPC Pass chain is not reachable under the initial policy. Malformed state fails before selection, and a Begin result lacking its exact human pending exchange fails immediately. Neither can be used to manufacture multiple automatic actions or bound exhaustion. Direct NPC Pass executor tests and the pure selector's supplied-empty-set test cover the retained seam only.
 
-Driving only one NPC per external trigger is rejected because it can leave Combat stalled with no authorized client operation and encourages creation of a public/internal "continue" button.
+The loop and participant-derived guard remain for defensive control flow and a separately approved future eligibility policy; no public/internal continuation button or new gameplay rule is introduced to exercise them.
 
 ## Human Defender Boundary
 
@@ -343,7 +347,9 @@ NPC driver
 
 The driver must not select Dodge or Fight Back, reuse the NPC defender policy, auto-resolve, impose a timeout, or let the Host substitute. Only the exact player owner may use the existing Phase 2H `respond` intent with the exact projected pending exchange and allowed response.
 
-Pending exchange checks take precedence over current actor inspection. Begin does not advance the turn, so continuing after it would otherwise risk a duplicate attack.
+Pending damage is checked first and fails closed. Inactive Combat can stop without an action. Every active state must pass common order/participant/character/response validation before either a human-current stop or a pending stop is accepted. A pending stop additionally validates the exact active attacker/current-turn and investigator defender/owner/response relationships; mere presence of `PendingExchange` is not sufficient. Pending response takes precedence over dispatching the current actor. Task 5 owns this pending validation and orchestration; the Task 3/4 shared structure validator alone does not implement the stop contract.
+
+After a successful NPC Begin, require `IsSuccess && Changed`, the same room and Combat IDs, exactly one new revision, unchanged round/turn/current attacker, and a nonempty pending exchange ID for the selected attacker and defender. The pending owner and normalized responses must match that canonical investigator; pending round/turn and response count must match the Begin input, and `CreatedRevision` is the input revision (the existing Begin convention). Pending damage must remain absent. Preserve the exact returned State object. A missing/wrong pending exchange, identity or revision mismatch, `Changed=false`, or an ended result throws the dedicated invariant before any further action; never refresh, reconstruct, retry, or accept it as an ordinary stop.
 
 ## Continuation After Player Respond
 
@@ -399,7 +405,7 @@ The dedicated continuation boundary may depend only on:
 
 `PlayerCombatIntentCoordinator` must have exactly the three dependencies listed above. It must not directly depend on `IGameStateStore`, `IDiceRoller`, `ICheckResolutionEngine`, `ICombatDamageEngine`, `IHpDamageEngine`, `IGameRealtimeNotifier`, SignalR `HubContext`, `IPlayerConnectionRegistry`, AI/provider services, persistence, or a queue/worker.
 
-It must not depend directly on:
+The continuation coordinator must not depend directly on:
 
 - `IGameStateStore`;
 - `IGameCoordinator` projection/query access;
@@ -475,12 +481,7 @@ NPC Begin         N+1 → N+2
 human response pending at N+2
 ```
 
-```text
-Player Pass       +1
-NPC 1 Pass        +1
-NPC 2 Pass        +1
-NPC 3 Begin       +1
-```
+NPC Pass chains are excluded from current runtime examples. Direct lower-layer NPC Pass still commits one independent revision when invoked on valid state.
 
 One player request can therefore advance by more than one revision. The client must continue treating revision as monotonic canonical state, not "one request equals +1."
 
@@ -492,8 +493,7 @@ Intermediate revisions remain observable and ordered under the existing outer `R
 
 ```text
 player commit publication
-→ NPC Pass/Begin commit publication
-→ any later NPC commit publication
+→ at most one NPC Begin commit publication
 → final HTTP viewer projection
 ```
 
@@ -504,7 +504,7 @@ Phase 2I does not aggregate, suppress, buffer, or publish only the final state. 
 Each transition is independently canonical. There is no transaction spanning the player action and all NPC continuation.
 
 - If Player Pass commits and NPC Begin fails, the Pass remains committed and reconnectable.
-- If NPC Pass commits and a later NPC action fails, that Pass remains committed and reconnectable.
+- A directly invoked lower-layer NPC Pass remains committed after a later failure; this is seam coverage, not a current runtime Pass-chain scenario.
 - If NPC Begin commits, the pending human exchange remains canonical even if the HTTP response or later application work fails.
 - If Resolve commits and Damage fails before commit, the resolved state and exact pending damage disposition remain canonical.
 - If a post-RNG Damage commit invariant fails, the existing non-retryable operator-recovery boundary remains in force.
@@ -544,11 +544,11 @@ The safety invariant is: two flows must not both commit an NPC action for the sa
 | --- | --- | --- |
 | Bound derived from canonical `CombatSession.Order.Count` | one full traversal is enough to reach a human boundary in a valid active session; adapts to roster size | **Selected** |
 | Fixed arbitrary count | either too small for valid rosters or too large to detect defects quickly | Rejected |
-| No bound | permits infinite Pass/wrap loops on malformed state | Rejected |
+| No bound | loses a defensive guard against future control-flow defects | Rejected |
 
 At continuation entry, set the maximum successful automatic NPC actions to the snapshotted canonical `Order.Count`. Count every committed NPC Begin or Pass. Begin must immediately stop at pending human response. If another automatic action would exceed the bound, fail closed with a dedicated consistency invariant.
 
-In a valid active two-sided session, at least one active investigator boundary must be encountered within one traversal. Exceeding the bound means the state/turn/eligibility assumptions are inconsistent; it is not a reason to keep passing. The driver scans only current participants/order, never the entire game history, and makes no AI/network call.
+Current valid execution stops after at most one Begin, so exhausting the bound is unreachable. Validate the guard structurally/control-flow-wise; do not weaken validation, invent Pass eligibility, or accept an invalid Begin result to reach it. Malformed state fails before selection. The driver scans only current participants/order, never the entire game history, and makes no AI/network call.
 
 ## Disconnect / Reconnect
 
@@ -585,7 +585,7 @@ Server operational logging may later record room ID, NPC participant ID, and sel
 
 Normal invalid/stale public player intents retain existing structured errors. An impossible NPC continuation state, failed safety bound, unexpected internal NPC transition rejection while correctly outer-gated, malformed participant/order relation, or unresolved pending damage at continuation entry is a server consistency boundary. Structural validation occurs before action selection, so malformed state causes this boundary with zero new mutation rather than an ordinary Pass.
 
-If implementation needs a dedicated exception such as `NpcCombatContinuationInvariantException`, `GameApi` may catch that exact approved type alongside existing Combat invariant types and map it to:
+Task 6 must add the exact `NpcCombatContinuationInvariantException` catch alongside existing Combat invariant types before Task 7 introduces the first production continuation call. The mapping is:
 
 ```text
 500 combat_consistency_failure
@@ -610,7 +610,7 @@ AI is not involved in Phase 2I.
 A future, separately approved chooser may propose only from a server-created safe legal action set:
 
 ```text
-safe NPC narrative identity + legal Attack(target IDs/labels) and Pass options
+safe NPC narrative identity + legal Attack(target IDs/labels) options
 → AI proposal
 → strict server validation against the current legal set and revision
 → deterministic application executor
@@ -640,11 +640,12 @@ Future implementation must add focused tests for at least:
 - NPC current with one legal human target: Begin exactly once, exact target, pending human response, stop.
 - NPC current with multiple legal targets: first active opposing investigator in stable canonical order is selected.
 - inactive or defeated structurally valid non-targets are skipped; same-side/non-investigator command candidates are rejected; malformed or hidden-invalid canonical participants fail closed before selection.
-- NPC current with a structurally valid supported empty legal-action set: canonical Pass once and inspect returned state; canonical corruption never enters this path.
+- Retained Pass seam: direct executor coverage and pure selector coverage using an explicitly supplied empty set; no current valid runtime state produces this set.
 - inactive Combat: no action.
-- pending exchange: no action.
+- structurally valid human pending exchange with exact canonical relationships: no action; malformed pending is an invariant.
 - pending damage: no action and consistency fail-closed.
-- human current actor: no action.
+- structurally valid active human current actor: no action; missing owner/character or other corruption is an invariant.
+- NPC Begin returned-state mismatches (room, Combat, revision, turn, target, owner, response capability, or `Changed=false`) fail before a second action.
 
 ### Human response and damage
 
@@ -656,10 +657,10 @@ Future implementation must add focused tests for at least:
 
 ### Consecutive NPCs and bound
 
-- `Player → NPC-A → NPC-B → Player-2`: deterministic continuation stops at human boundary.
-- NPC-A Pass then NPC-B Attack: exact revision/publication order and no duplicate action.
-- multiple NPC Pass actions wrap through existing canonical rules without duplicate round wrap or dying check.
-- malformed state that would Pass forever reaches the `Order.Count` guard and fails closed.
+- `Player → NPC-A → NPC-B → Player-2`: NPC-A Begin stops at human response; a later Respond/Damage continuation may drive NPC-B.
+- No runtime NPC-A Pass then NPC-B Attack test; retain direct executor Pass revision/publication and canonical turn/wrap coverage.
+- Malformed state fails before any selection or mutation; invalid Begin results never continue the loop.
+- The `Order.Count` guard is defensive structural/control-flow coverage; current valid execution cannot exhaust it.
 
 ### Revision, publication, and HTTP
 
@@ -696,7 +697,7 @@ Future implementation must add focused tests for at least:
 
 ## Product Limitations
 
-After a future Phase 2I implementation, Multiplayer Combat can automatically advance an already-active NPC opponent turn using one deterministic non-impaling melee policy. It can select the first legal active investigator, create the normal pending exchange, wait for that player, or canonically Pass when no target exists.
+After Tasks 5–10 are implemented and validated, Multiplayer Combat can advance an already-active NPC turn by selecting the first legal active investigator, committing one normal pending exchange, and waiting for that player. Current valid turns always have a target; runtime Pass is not a delivered behavior. Tasks 1–4 and their correction do not yet provide this automatic continuation.
 
 It still cannot start or end Combat publicly, choose tactics, vary attacker personality, select weapons, attack at range, use Firearms/Impaling, move, cast spells, manage inventory/ammunition, run Scenario encounters, substitute for disconnected players, recover process crashes, persist Combat, or scale across processes. It is a deterministic loop-completion slice, not an AI Combat system.
 
@@ -784,4 +785,4 @@ Approve Phase 2I as a deterministic server-internal continuation slice:
 8. Keep connection status out of target legality and leave the exact human defender response pending through disconnect/reconnect.
 9. Add no route, client control, attacker-policy snapshot, AI gameplay, store access, recovery loop, weapon selection, Firearms, or Scenario behavior.
 
-This design is approved after continuation/executor boundary review. Its implementation plan is documented separately; implementation has not started.
+This design is approved after continuation/executor boundary review. Tasks 1–4 and their locally validated boundary correction are present; Tasks 5–10 remain unimplemented. The human-stop/postcondition contract and moving the exact API catch to Task 6 are plan corrections, not completed production work.

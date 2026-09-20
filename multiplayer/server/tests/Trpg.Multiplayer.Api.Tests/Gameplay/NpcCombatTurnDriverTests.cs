@@ -129,6 +129,54 @@ public sealed class NpcCombatTurnDriverTests
         Assert.Equal("NpcCombatContinuationInvariantException", exception.GetType().Name);
     }
 
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("undefined")]
+    [InlineData("mixed")]
+    public void ValidateNpcTurn_RejectsInvalidDefenderResponses(string responseCase)
+    {
+        CombatResponse[] responses = responseCase switch
+        {
+            "empty" => [],
+            "undefined" => [(CombatResponse)99],
+            _ => [CombatResponse.Dodge, (CombatResponse)99]
+        };
+        var state = CreateState(
+            ["opponent:0", "character:first"],
+            [Npc("opponent:0"), Investigator("character:first") with { AvailableResponses = responses }]);
+
+        Assert.Throws<NpcCombatContinuationInvariantException>(() => CombatContinuationStateValidator.ValidateNpcTurn(state));
+        Assert.Null(state.Combat!.PendingExchange);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ValidateNpcTurn_RejectsDuplicateCharacterIdentityWithDedicatedInvariant(bool duplicateCharacterRows)
+    {
+        var investigator = Investigator("character:first");
+        var state = CreateState(["opponent:0", "character:first"], [Npc("opponent:0"), investigator]);
+        var session = state.Combat!;
+        var characters = state.Characters;
+        if (duplicateCharacterRows)
+        {
+            characters = characters.Append(characters[0]).ToArray();
+        }
+        else
+        {
+            var alias = investigator with { ParticipantId = new CombatParticipantId("character:alias") };
+            session = session with
+            {
+                Order = session.Order.Append(alias.ParticipantId).ToArray(),
+                Participants = session.Participants.Append(alias).ToArray()
+            };
+        }
+        var malformed = new MultiplayerGameState(
+            state.RoomId, state.Revision, state.Status, state.CreatedAt, characters, combat: session);
+
+        Assert.Throws<NpcCombatContinuationInvariantException>(() => CombatContinuationStateValidator.ValidateNpcTurn(malformed));
+    }
+
     private static MultiplayerGameState CreateState(
         IReadOnlyList<string> order,
         IReadOnlyList<CombatParticipantState> participants,

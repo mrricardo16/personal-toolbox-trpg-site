@@ -2,11 +2,24 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Complete an already-active Multiplayer Combat loop when the current actor is an unowned NPC opponent, using deterministic server-internal Attack-or-Pass selection while preserving human defender authority and all existing canonical transition rules.
+**Goal:** Complete an already-active Multiplayer Combat loop when the current actor is an unowned NPC opponent, using one deterministic server-internal Begin against the first legal investigator and stopping at human pending response. Preserve human defender authority and canonical rules; NPC Pass remains a dormant lower-layer seam, not a reachable current runtime branch.
 
 **Architecture:** `PlayerCombatIntentCoordinator` retains the latest state returned by successful canonical player transitions and delegates it to `ICombatContinuationCoordinator`. The continuation validates canonical structure, uses a pure `NpcCombatTurnDriver`, and invokes narrow NPC Begin/Pass methods implemented by the same singleton `GameCoordinator`; each canonical wrapper independently locks, commits, increments one revision, and publishes once.
 
 **Tech Stack:** .NET 8 / ASP.NET Core minimal API, C# records and internal interfaces, xUnit, SignalR integration tests, Vue 3 / TypeScript compatibility validation, PowerShell validation scripts.
+
+**Status (2026-09-20):** Tasks 1–4 are implemented. Their focused NPC boundary correction passed historical RED/GREEN on 2026-09-17 and a 103-case compatibility rerun on 2026-09-20; the original task reports remain historical evidence. Tasks 5–10 are not implemented. The stop/postcondition clarifications and API catch moving to Task 6 below are future requirements, not completed code. No commit or push is authorized by this plan update.
+
+## Next execution checkpoint (2026-09-20)
+
+The user has now authorized committing and pushing the reviewed boundary correction. This delivery does not implement Task 5 or authorize treating later tasks as complete. Resume implementation at Task 5; do not repeat Tasks 1–4.
+
+1. **Task 5 first:** add the coordinator tests and record actual RED, implement only the two-dependency bounded coordinator and DI, then run its focused GREEN and NPC executor/selector compatibility tests. Pending damage fails closed; active human/pending stops require validation; the normal NPC path is one Begin followed by exact human pending. Snapshot the entry order count as the defensive bound. No public intent integration yet.
+2. **Task 6 next:** retain exact transition-returned State, add the third player-coordinator dependency, and install/test the dedicated safe-500 mapping. Production continuation calls must remain zero.
+3. **Tasks 7–8:** integrate Player Pass, then Melee/Respond, only after Task 6's error boundary is green. One continuation call per eligible player flow; canonical wrappers alone publish.
+4. **Tasks 9–10:** verify concurrency, partial commits, reconnect and privacy, then run aggregate validation and update factual handoff documentation. Do not claim automatic NPC gameplay is delivered before these gates.
+
+Each task retains its existing file scope, exact RED/GREEN commands, independent review, UTF-8 and whitespace checks, and non-force delivery gate. Stop on a real design contradiction rather than inventing runtime Pass eligibility, recovery, or retry behavior.
 
 ## Global Constraints
 
@@ -21,7 +34,7 @@
 - Continuation canonical input is transition-returned `MultiplayerGameState` only; no application-layer store/query recovery is permitted.
 - `PlayerCombatIntentCoordinator`, `ICombatContinuationCoordinator`, and `NpcCombatTurnDriver` publish zero times. Only a canonical `GameCoordinator` transition wrapper publishes, exactly once after each successful changed transition.
 - One HTTP-owned `RoomMutationDeliveryGate` lease surrounds the entire player intent plus synchronous continuation. No application coordinator reacquires it. Each canonical NPC transition uses only the existing private per-room `GameCoordinator` lock.
-- Treat malformed canonical state and pending damage as `NpcCombatContinuationInvariantException`, with no new mutation. A Pass is legal only for a structurally valid empty legal-action set.
+- Treat malformed canonical state and pending damage as `NpcCombatContinuationInvariantException`, with no new mutation. Current valid NPC turns always have an investigator target; Pass is covered only as a retained lower-layer seam until a future legal empty-action rule is separately approved.
 - Earlier commits remain canonical after later failure. Never roll back, refresh-and-retry, reroll, or retry the whole continuation.
 
 ## Planned File Structure
@@ -273,7 +286,7 @@ Register `NpcCombatTurnDriver` as a singleton and `ICombatContinuationCoordinato
 
 - [ ] **Step 1: Write failing coordinator tests.**
 
-Cover inactive = `CombatEnded`/zero calls; pending exchange = `WaitingForPlayerResponse`/zero calls; human current = `NoChange`; pending damage = exception/zero calls; NPC+target = one Begin using the exact entry revision/actor/target, then uses the exact returned state and stops at its pending exchange; maximum successful automatic actions is defensively bounded by entry `Order.Count` and the `Count+1` action is never invoked; iteration not recursion; unexpected executor failure throws; no store/query/dice/engine/notifier/Hub/connection/AI/gate dependency. Do not manufacture a runtime NPC Pass chain: under current valid two-side melee rules, the validated current NPC always has a legal investigator target.
+Cover inactive = `CombatEnded`/zero calls; a validated human pending exchange = `WaitingForPlayerResponse`/zero calls; a validated active human current = `NoChange`; malformed human identity or pending attacker/current/defender/owner/response relations = dedicated invariant/zero calls; pending damage = exception/zero calls. NPC+target invokes one Begin with the exact entry revision/actor/target, preserves the exact returned State, validates its postcondition, then stops at human pending. Returned wrong room/Combat/revision/turn/target/owner/responses, missing pending, ended Combat, or `Changed=false` must fail before any second action. The defensive maximum is entry `Order.Count`; the `Count+1` action is never invoked; no recursion or store/query/dice/engine/notifier/Hub/connection/AI/gate dependency. Do not manufacture a runtime NPC Pass chain or use an invalid Begin result to reach the bound.
 
 - [ ] **Step 2: Run RED.**
 
@@ -285,7 +298,9 @@ Expected RED: missing continuation contract/coordinator/status types.
 
 - [ ] **Step 3: Implement the minimum iterative loop.**
 
-Capture `maxActions = entryState.Combat?.Order.Count ?? 0`; examine only the current returned state. At entry and after every returned state, check pending damage first and fail closed. Then stop at inactive Combat, pending human exchange, or human actor. Validate every active continuation state before selection. Before invoking another executor action, require `automaticActions < maxActions`; invoke Begin or Pass with the current state's exact revision/actor/target; increment count only after a successful changed action; replace local state with `result.Value.State`; never refresh or retry. After a successful current-rule Begin, require the returned active Combat state to contain the exact canonical pending exchange for the selected NPC attacker and investigator defender; otherwise throw the dedicated invariant rather than continuing. Keep the Pass branch for a future validated legal empty-action rule, but do not claim it is currently reachable.
+Capture `maxActions = entryState.Combat?.Order.Count ?? 0`; examine only the current returned state. At entry and after every returned state, check pending damage first and fail closed. Inactive Combat stops. For every active state, run common order/participant/character/response validation before accepting a human-current or pending stop. Reuse the Task 3/4 `ValidateActiveStructure` helper, then add the required pending attacker/current-turn and exact investigator defender/owner/response relationship validation. The helper alone does not implement that pending contract. After validated pending/human stops, use NPC-specific validation and selection. Before invoking another executor action, require `automaticActions < maxActions`; invoke with the current state's exact revision/actor/target; require successful changed execution and keep `result.Value.State` itself. Never refresh, reconstruct, or retry.
+
+For each NPC Begin result, require `IsSuccess && Changed`, same RoomId and CombatId, revision exactly input+1, active Combat, unchanged round/turn/current attacker, no pending damage, and a nonempty pending ExchangeId for exactly the selected NPC and investigator. Pending owner and normalized responses match that canonical defender; pending round/turn and response count match the input; `CreatedRevision` equals the input revision, consistent with the existing Begin core. Any violation throws the dedicated invariant before a second action, rather than becoming a normal stop or another iteration. Only after this check count the action and return the exact result State at human pending. Keep the Pass branch dormant; no new eligibility rule is part of this task.
 
 - [ ] **Step 4: Run GREEN and record evidence.**
 
@@ -299,11 +314,13 @@ Run the Step 2 command. Expected GREEN: all stop, defensive bound, dependency, a
 
 ---
 
-### Task 6: Prepare Latest-State Retention and Add the Third Player Coordinator Dependency
+### Task 6: Prepare Latest-State Retention, the Third Dependency, and the Safe Error Boundary
 
 **Files:**
 - Modify: `multiplayer/server/src/Trpg.Multiplayer.Api/Gameplay/PlayerCombatIntentCoordinator.cs`
 - Modify: `multiplayer/server/src/Trpg.Multiplayer.Api/Program.cs`
+- Modify: `multiplayer/server/src/Trpg.Multiplayer.Api/GameApi.cs`
+- Modify: `multiplayer/server/tests/Trpg.Multiplayer.Api.Tests/Gameplay/GameApiTests.cs`
 - Modify: `multiplayer/server/tests/Trpg.Multiplayer.Api.Tests/Gameplay/PlayerCombatIntentCoordinatorTests.cs`
 - Create: `.superpowers/sdd/phase-2i-task-6-report.md`
 
@@ -322,29 +339,33 @@ internal sealed class PlayerCombatIntentCoordinator(
 
 `ResolveExactPendingDamageAsync` returns the Resolve state when no Damage follows, the Damage state when Damage commits, and the last committed state plus mapped failure when Damage fails. Pass state is retained in the same narrow application form for later delegation.
 
-Task 6 creates the dependency and state-retention seam only. It must not call `ICombatContinuationCoordinator.ContinueAsync` from any production Pass, Melee, or Respond success path; existing Phase 2H public behavior remains unchanged.
+Task 6 creates the dependency/state-retention seam and installs the exact safe API error boundary before Task 7's first production continuation call. It must not call `ICombatContinuationCoordinator.ContinueAsync` from any production Pass, Melee, or Respond success path; existing Phase 2H success behavior remains unchanged. `RunCombatIntentAsync` catches exactly `NpcCombatContinuationInvariantException` alongside existing dedicated invariants and returns status 500 body `{ "code": "combat_consistency_failure" }`, without revision/detail/retry hint. No generic catch or route change.
 
 - [ ] **Step 1: Add failing latest-state and dependency tests.**
 
 Require exactly the three constructor dependencies in exact order; forbid every listed direct dependency category. Assert the private/application helpers retain the exact `PassCombatTurnResult.State`, no-Damage `ResolvePendingExchangeResult.State`, and Damage `ResolveCombatDamageResult.State` without reconstruction or a state query. Assert all public Pass/Melee/Respond success paths invoke the continuation fake zero times, while existing Phase 2H behavior remains green.
 
+Add a dedicated API invariant test using a throwing intent test double to prove the minimal safe-500 body without enabling production continuation; assert no exception detail, revision, retry hint, or new route.
+
 - [ ] **Step 2: Run RED.**
 
 ```powershell
-dotnet test multiplayer/server/Trpg.Multiplayer.slnx --no-restore --filter "FullyQualifiedName~PlayerCombatIntentCoordinatorTests.PlayerCombatIntentCoordinator_HasOnlyApprovedStateAndTransitionDependencies|FullyQualifiedName~PlayerCombatIntentCoordinatorTests.LatestState|FullyQualifiedName~PlayerCombatIntentCoordinatorTests.HumanDefenderBegin" --nologo -v:minimal
+dotnet test multiplayer/server/Trpg.Multiplayer.slnx --no-restore --filter "FullyQualifiedName~PlayerCombatIntentCoordinatorTests.PlayerCombatIntentCoordinator_HasOnlyApprovedStateAndTransitionDependencies|FullyQualifiedName~PlayerCombatIntentCoordinatorTests.LatestState|FullyQualifiedName~PlayerCombatIntentCoordinatorTests.HumanDefenderBegin|FullyQualifiedName~GameApiTests.NpcCombatContinuation" --nologo -v:minimal
 ```
 
-Expected RED: constructor count is two, the latest-state outcome/helper is absent, and the successful Damage helper discards the final committed state. This RED must not require actual NPC continuation.
+Expected RED: constructor count is two, the latest-state outcome/helper is absent, the successful Damage helper discards the final committed state, and the exact NPC invariant mapping is absent. This RED must not require actual NPC continuation.
 
 - [ ] **Step 3: Implement delegation-only state retention.**
 
 Add only `ICombatContinuationCoordinator`. Refactor the damage helper to return `PlayerCombatTransitionOutcome`, and retain successful Pass/Resolve/Damage state in the narrow private/application helper needed by Tasks 7 and 8. Do not call `ContinueAsync` yet. Do not put NPC selection, target, loop, authority, dice, damage, or turn logic in this class.
 
+Add the exact NPC invariant catch through the existing `CombatInvariantError`; change no endpoints and add no `catch (Exception)`.
+
 - [ ] **Step 4: Run GREEN and record evidence.**
 
-Run the Step 2 command and all `PlayerCombatIntentCoordinatorTests`. Expected GREEN: the dependency/state-retention seam passes, the continuation fake records zero public-success calls, and Phase 2H behavior is unchanged. Run strict UTF-8 and `git diff --check`.
+Run the Step 2 command and all `PlayerCombatIntentCoordinatorTests`. Expected GREEN: state retention and the dedicated safe-500 mapping pass, the continuation fake records zero public-success calls, and Phase 2H success behavior is unchanged. Run strict UTF-8 and `git diff --check`.
 
-**Invariants:** constructor dependency count exactly three; continuation call count is zero in Task 6 public flows; application publications zero; no store recovery; no extra public intent.
+**Invariants:** constructor dependency count exactly three; continuation call count is zero in Task 6 public flows; application publications zero; exact safe-500 mapping exists before Task 7; no store recovery or extra public intent.
 
 **Commit:** `refactor: retain combat state for continuation`
 
@@ -361,6 +382,8 @@ Run the Step 2 command and all `PlayerCombatIntentCoordinatorTests`. Expected GR
 - Create: `.superpowers/sdd/phase-2i-task-7-report.md`
 
 **Contracts:** This is the first production continuation call site. Player Pass commits `N→N+1`, then continuation consumes exactly that returned state once. If NPC attacks, Begin commits/publishes `N+1→N+2`; final HTTP projection is revision `N+2` and application layers publish zero times.
+
+**Prerequisite:** Task 6's exact NPC invariant catch and safe-500 tests are green before this production call is introduced.
 
 - [ ] **Step 1: Add failing Pass integration tests.**
 
@@ -442,14 +465,13 @@ Run Step 2 and all coordinator/realtime Combat intent tests. Expected GREEN: lat
 ### Task 9: Lock Error, Concurrency, Delivery, Disconnect, and Public-Surface Boundaries
 
 **Files:**
-- Modify: `multiplayer/server/src/Trpg.Multiplayer.Api/GameApi.cs`
 - Modify: `multiplayer/server/tests/Trpg.Multiplayer.Api.Tests/Gameplay/GameApiTests.cs`
 - Modify: `multiplayer/server/tests/Trpg.Multiplayer.Api.Tests/Gameplay/CombatContinuationCoordinatorTests.cs`
 - Modify: `multiplayer/server/tests/Trpg.Multiplayer.Api.Tests/Realtime/SignalRGameDeliveryTests.cs`
 - Modify: `multiplayer/server/tests/Trpg.Multiplayer.Api.Tests/Realtime/DisconnectReconnectTests.cs`
 - Create: `.superpowers/sdd/phase-2i-task-9-report.md`
 
-**Contracts:** `RunCombatIntentAsync` catches exactly `NpcCombatContinuationInvariantException` in addition to existing dedicated invariants and maps it to status 500 body `{ "code": "combat_consistency_failure" }`, with no revision/detail/retry hint. No `catch (Exception)`.
+**Contracts:** Preserve and regression-test Task 6's exact `NpcCombatContinuationInvariantException` mapping: status 500 body `{ "code": "combat_consistency_failure" }`, without revision/detail/retry hint or generic catch. Task 9 does not introduce this production catch for the first time.
 
 - [ ] **Step 1: Add failing safety tests.**
 
@@ -461,11 +483,11 @@ Cover two continuations with the same entry revision: one canonical Begin action
 dotnet test multiplayer/server/Trpg.Multiplayer.slnx --no-restore --filter "FullyQualifiedName~CombatContinuationCoordinatorTests.Concurrent|FullyQualifiedName~CombatContinuationCoordinatorTests.Partial|FullyQualifiedName~GameApiTests.NpcCombatContinuation|FullyQualifiedName~GameApiTests.CombatIntentRoutes|FullyQualifiedName~SignalRGameDeliveryTests.NpcCombat|FullyQualifiedName~DisconnectReconnectTests.NpcCombat" --nologo -v:minimal
 ```
 
-Expected RED: dedicated exception mapping and new end-to-end concurrency/disconnect cases are absent.
+Expected RED: new end-to-end concurrency/disconnect behavior assertions expose any remaining gaps. The existing Task 6 exception mapping is regression GREEN, not a fabricated new feature RED; record actual outcomes separately.
 
-- [ ] **Step 3: Add only the dedicated API catch and test seams.**
+- [ ] **Step 3: Add only the remaining safety tests and test seams.**
 
-Add the exact catch through `CombatInvariantError`. Make no endpoint mapping changes. Use test fakes/barriers to trigger competing calls and failures; do not add production retry/dedupe/connection logic.
+Keep the already implemented Task 6 catch and endpoint mappings unchanged. Use test fakes/barriers to trigger competing calls and failures; do not add production retry/dedupe/connection logic. Existing behavior that is GREEN on adding coverage is regression evidence, not a manufactured RED.
 
 - [ ] **Step 4: Run GREEN and record evidence.**
 

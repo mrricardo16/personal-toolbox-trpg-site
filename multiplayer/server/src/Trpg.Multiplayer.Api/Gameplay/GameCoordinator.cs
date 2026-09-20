@@ -484,6 +484,12 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
 
     private GameResult<BeginOpposedExchangeResult> BeginNpcOpposedExchangeCore(BeginNpcOpposedExchangeCommand command)
     {
+        var roomError = ValidateNpcRoom(command.RoomId);
+        if (roomError is not null)
+        {
+            return GameResult<BeginOpposedExchangeResult>.Failure(roomError.Value);
+        }
+
         var contextError = LoadBeginOpposedExchangeContext(
             command.RoomId,
             command.ExpectedGameRevision,
@@ -538,6 +544,11 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
         if (session.PendingExchange is not null)
         {
             return GameErrorCode.PendingConflict;
+        }
+
+        if (validateNpcCanonicalState)
+        {
+            CombatContinuationStateValidator.ValidateActiveStructure(state);
         }
 
         var currentActorId = session.Order.ElementAtOrDefault(session.TurnIndex);
@@ -1115,6 +1126,12 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
 
     private GameResult<PassCombatTurnResult> PassNpcCombatTurnCore(PassNpcCombatTurnCommand command)
     {
+        var roomError = ValidateNpcRoom(command.RoomId);
+        if (roomError is not null)
+        {
+            return GameResult<PassCombatTurnResult>.Failure(roomError.Value);
+        }
+
         var context = LoadPassCombatTurnContext(
             command.RoomId,
             command.ExpectedGameRevision,
@@ -1123,6 +1140,11 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
         if (context is null)
         {
             return GameResult<PassCombatTurnResult>.Failure(errorCode!.Value);
+        }
+
+        if (context.Actor.ParticipantId.Value != command.NpcParticipantId)
+        {
+            return GameResult<PassCombatTurnResult>.Failure(GameErrorCode.InvalidParticipant);
         }
 
         EnsureUniqueCanonicalParticipant(context.Session, command.NpcParticipantId, "NPC actor");
@@ -1164,6 +1186,11 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             return null;
         }
 
+        if (validateNpcCanonicalState)
+        {
+            CombatContinuationStateValidator.ValidateActiveStructure(state);
+        }
+
         var currentActorId = session.Order.ElementAtOrDefault(session.TurnIndex);
         var actors = session.Participants
             .Where(participant => participant.ParticipantId == currentActorId)
@@ -1181,6 +1208,19 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
         }
 
         return new PassCombatTurnContext(state, session, actor);
+    }
+
+    private GameErrorCode? ValidateNpcRoom(Guid roomId)
+    {
+        // 修改时间：2026-09-17 17:52:51
+        // 修改说明：NPC 独立核验房间生命周期；共享 loader 的 NPC 分支在提交前校验规范结构。
+        // 修改原因：防止孤立游戏状态或损坏身份被内部命令提交；保留玩家授权及原有错误顺序。
+        if (!roomStore.TryGet(roomId, out var room) || room is null)
+        {
+            return GameErrorCode.RoomNotFound;
+        }
+
+        return room.Status == RoomStatus.Closed ? GameErrorCode.RoomClosed : null;
     }
 
     private static bool ValidatePlayerPassAuthority(
