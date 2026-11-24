@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.SignalR;
@@ -18,6 +19,83 @@ public sealed class DisconnectReconnectTests(WebApplicationFactory<Program> fact
 {
     private static readonly TimeSpan EventTimeout = TimeSpan.FromSeconds(5);
     private readonly List<HubConnection> connections = [];
+
+    [Fact]
+    public async Task NpcCombat_DisconnectedActiveOwnerIsTargetedAndReconnectRestoresOnlyTheirExactResponse()
+    {
+        var room = await CreateRoomAsync("Owner");
+        var other = await JoinRoomAsync(room.InviteCode, "Other participant");
+        var observer = await JoinRoomAsync(room.InviteCode, "Nonparticipant");
+        using var initialize = await PostAuthorizedAsync($"/api/rooms/{room.RoomId}/game/initialize",
+            room.PlayerSessionToken, new
+            {
+                characters = new[]
+                {
+                    new { playerId = room.PlayerId, name = "Owner", checkValues = CombatValues(80, 60, 40), health = new { currentHp = 12, maxHp = 12, con = 60 } },
+                    new { playerId = other.PlayerId, name = "Other", checkValues = CombatValues(70, 60, 40), health = new { currentHp = 12, maxHp = 12, con = 60 } }
+                }
+            });
+        Assert.Equal(HttpStatusCode.Created, initialize.StatusCode);
+        var initialized = (await initialize.Content.ReadFromJsonAsync<GameSnapshot>())!;
+        var ownerId = initialized.Characters.Single(character => character.OwnerPlayerId == room.PlayerId).CharacterId;
+        var otherId = initialized.Characters.Single(character => character.OwnerPlayerId == other.PlayerId).CharacterId;
+        var games = factory.Services.GetRequiredService<GameCoordinator>();
+        var npc = Assert.Single((OpponentDefinition[])CreateOpponentDefinitions()) with { Dex = 60 };
+        Assert.True((await games.StartCombatAsync(new StartCombatCommand(
+            room.RoomId, room.PlayerId, 1, [ownerId, otherId], [npc]))).IsSuccess);
+        using var ownerPass = await PostAuthorizedAsync($"/api/rooms/{room.RoomId}/game/combat/pass",
+            room.PlayerSessionToken, new { expectedGameRevision = 2, actorCharacterId = ownerId });
+        Assert.Equal(HttpStatusCode.OK, ownerPass.StatusCode);
+        var (connection, attached) = await AttachAsync(room.PlayerSessionToken);
+        await StopAndWaitAsync(connection);
+        await WaitForCanonicalPlayerAsync(room.RoomId, room.PlayerId, false, attached.Revision + 1);
+        var store = factory.Services.GetRequiredService<IGameStateStore>();
+        Assert.True(store.TryGet(room.RoomId, out var before));
+        Assert.Equal(3, before!.Revision);
+        Assert.True(before.Combat!.Participants.Single(participant => participant.CharacterId == ownerId).Active);
+
+        using var otherPass = await PostAuthorizedAsync($"/api/rooms/{room.RoomId}/game/combat/pass",
+            other.PlayerSessionToken, new { expectedGameRevision = 3, actorCharacterId = otherId });
+        Assert.Equal(HttpStatusCode.OK, otherPass.StatusCode);
+        Assert.True(store.TryGet(room.RoomId, out var committed));
+        Assert.Equal(5, committed!.Revision);
+        var pending = Assert.IsType<PendingCombatExchange>(committed.Combat!.PendingExchange);
+        Assert.Equal("opponent:0", pending.AttackerParticipantId.Value);
+        Assert.Equal($"character:{ownerId}", pending.DefenderParticipantId.Value);
+        Assert.Equal(room.PlayerId, pending.DefenderOwnerPlayerId);
+        Assert.Equal(4, pending.CreatedRevision);
+        Assert.Empty(committed.Combat.ResponseCounts);
+        Assert.Empty(committed.Combat.DamageDispositions);
+        Assert.Empty(committed.Combat.History);
+        Assert.Null(committed.Combat.LastExchange);
+        Assert.True(factory.Services.GetRequiredService<IRoomStore>().TryGet(room.RoomId, out var disconnected));
+        Assert.False(disconnected!.Players.Single(player => player.PlayerId == room.PlayerId).IsConnected);
+
+        var ownerSnapshot = await AttachForGameAsync(room.PlayerSessionToken);
+        var otherSnapshot = await AttachForGameAsync(other.PlayerSessionToken);
+        var observerSnapshot = await AttachForGameAsync(observer.PlayerSessionToken);
+        Assert.True(store.TryGet(room.RoomId, out var after));
+        Assert.Same(committed, after);
+        AssertCombatStateEqual(committed, after!);
+        var response = Assert.IsType<CombatPendingResponseSnapshot>(ownerSnapshot.Combat!.ViewerActions!.PendingResponse);
+        Assert.Equal(pending.ExchangeId, response.ExchangeId);
+        Assert.Equal(["dodge", "fight_back"], response.AvailableResponses);
+        Assert.Equal("defender", ownerSnapshot.Combat.Pending!.Role);
+        Assert.Equal("observer", otherSnapshot.Combat!.Pending!.Role);
+        Assert.Null(otherSnapshot.Combat.ViewerActions);
+        Assert.Null(observerSnapshot.Combat);
+        foreach (var (snapshot, viewer) in new[]
+        {
+            (ownerSnapshot, room.PlayerId), (otherSnapshot, other.PlayerId), (observerSnapshot, observer.PlayerId)
+        })
+        {
+            Assert.Equal(5, snapshot.Revision);
+            var json = JsonSerializer.Serialize(snapshot);
+            Assert.Equal(JsonSerializer.Serialize(GameProjection.Build(committed, viewer)), json);
+            foreach (var field in new[] { "NpcResponsePolicy", "ResponseAllowance", "RawRolls", "DamageDispositions", "DyingSchedule", "History", "SourceId", "Provenance" })
+                Assert.DoesNotContain(field, json, StringComparison.OrdinalIgnoreCase);
+        }
+    }
 
     [Fact]
     public async Task Disconnect_PreservesMembershipAndReadyStateButSetsConnectedFalse()

@@ -773,7 +773,7 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             return GameResult<ResolveCombatDamageResult>.Failure(GameErrorCode.RoomClosed);
         }
 
-        if (!stateStore.TryGet(command.RoomId, out var state) || state?.Combat is not { Active: true } session)
+        if (!stateStore.TryGet(command.RoomId, out var state) || state?.Combat is not { } session)
         {
             return GameResult<ResolveCombatDamageResult>.Failure(GameErrorCode.InvalidCombat);
         }
@@ -787,7 +787,8 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             || !session.DamageDispositions.TryGetValue(command.ExchangeId, out var dispositionState)
             || dispositionState is null)
         {
-            return GameResult<ResolveCombatDamageResult>.Failure(GameErrorCode.InvalidExchange);
+            return GameResult<ResolveCombatDamageResult>.Failure(
+                session.Active ? GameErrorCode.InvalidExchange : GameErrorCode.InvalidCombat);
         }
 
         ValidateDamageDispositionState(command.ExchangeId, dispositionState);
@@ -796,6 +797,11 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             return GameResult<ResolveCombatDamageResult>.Success(
                 new ResolveCombatDamageResult(state, dispositionState.Result!),
                 changed: false);
+        }
+
+        if (!session.Active)
+        {
+            return GameResult<ResolveCombatDamageResult>.Failure(GameErrorCode.InvalidCombat);
         }
 
         if (state.Revision != command.ExpectedGameRevision)
@@ -968,15 +974,13 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             Participants = nextParticipants,
             DyingSchedule = nextDyingSchedule
         };
-        var repaired = RepairCombatAfterDamage(state, appliedSession, nextCharacters);
-        rngBegan |= repaired.RngBegan;
         return ConsumeCombatDamageDisposition(
             state,
-            repaired.Session,
+            appliedSession,
             dispositionState,
             result,
             rngBegan,
-            repaired.Characters);
+            nextCharacters);
     }
 
     private GameResult<ResolveCombatDamageResult> ConsumeCombatDamageDisposition(
@@ -993,7 +997,15 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             Status = DamageDispositionStatus.Consumed,
             Result = result
         };
-        var nextSession = session with { DamageDispositions = damageDispositions };
+        var nextSession = EndCombatIfSideDefeated(session with { DamageDispositions = damageDispositions });
+        if (nextSession.Active && characters is not null)
+        {
+            var repaired = RepairCombatAfterDamage(state, nextSession, characters);
+            nextSession = repaired.Session;
+            characters = repaired.Characters;
+            rngBegan |= repaired.RngBegan;
+        }
+
         var replacement = new MultiplayerGameState(
             state.RoomId,
             state.Revision + 1,
@@ -1026,12 +1038,6 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
         CombatSession session,
         IReadOnlyList<CharacterState> characters)
     {
-        var ended = EndCombatIfSideDefeated(session);
-        if (!ended.Active)
-        {
-            return new CombatDamageRepair(characters, ended, false);
-        }
-
         var currentIndex = Math.Clamp(session.TurnIndex, 0, session.Order.Count);
         var nextTurn = FindNextActiveTurn(session, currentIndex);
         if (nextTurn < session.Order.Count)
@@ -1049,10 +1055,7 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             session);
         var dyingRngBegan = WillRollDyingCheckAtRoundWrap(stateAfterDamage, session);
         var wrapped = AdvanceTurn(stateAfterDamage, session, session.ActionCounts, session.ResponseCounts);
-        return new CombatDamageRepair(
-            wrapped.Characters,
-            EndCombatIfSideDefeated(wrapped.Session),
-            dyingRngBegan);
+        return new CombatDamageRepair(wrapped.Characters, wrapped.Session, dyingRngBegan);
     }
 
     private static bool WillRollDyingCheckAtRoundWrap(
@@ -1084,14 +1087,20 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
 
     private static CombatSession EndCombatIfSideDefeated(CombatSession session)
     {
-        string? reason = null;
-        if (!session.Participants.Any(participant => participant.Side == "opponent" && participant.Active))
+        if (session.DamageDispositions.Values.Any(entry => entry.Status == DamageDispositionStatus.Pending))
         {
-            reason = "opposition_defeated";
+            return session;
         }
-        else if (!session.Participants.Any(participant => participant.Side == "investigator" && participant.Active))
+
+        string? reason = null;
+        // A round wrap can defeat the last investigator before their pending Fight Back defeats the last opponent.
+        if (!session.Participants.Any(participant => participant.Side == "investigator" && participant.Active))
         {
             reason = "investigators_defeated";
+        }
+        else if (!session.Participants.Any(participant => participant.Side == "opponent" && participant.Active))
+        {
+            reason = "opposition_defeated";
         }
 
         return reason is null
@@ -1603,7 +1612,7 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
 
         return new CombatTurnAdvance(
             state.Characters.Select(character => characters[character.CharacterId]).ToArray(),
-            wrappedSession);
+            EndCombatIfSideDefeated(wrappedSession));
     }
 
     private static bool CanScheduleDying(CharacterHealthState health) =>

@@ -180,6 +180,10 @@ public static class GameApi
             {
                 return CombatInvariantError(roomId, loggerFactory, exception);
             }
+            catch (NpcCombatContinuationInvariantException exception)
+            {
+                return CombatInvariantError(roomId, loggerFactory, exception);
+            }
         });
     }
 

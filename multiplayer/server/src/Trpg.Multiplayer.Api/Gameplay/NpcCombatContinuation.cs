@@ -104,9 +104,10 @@ internal static class CombatContinuationStateValidator
             }
         }
 
-        if (!session.Participants.Any(participant => participant.Active && participant.Kind == "investigator"))
+        if (!session.Participants.Any(participant => participant.Active
+            && participant.Kind == "investigator" && participant.Side == "investigator"))
         {
-            throw new NpcCombatContinuationInvariantException("Active Combat has no active investigator.");
+            throw new NpcCombatContinuationInvariantException("Active Combat has no active participant on the investigator side.");
         }
     }
 
@@ -120,7 +121,9 @@ internal static class CombatContinuationStateValidator
 
     private static void EnsureInvestigatorShape(CombatParticipantState participant, string role)
     {
-        if (participant.Kind != "investigator" || participant.Side != "investigator" || participant.CharacterId is null || participant.OwnerPlayerId is null)
+        if (participant.Kind != "investigator" || participant.Side != "investigator"
+            || participant.CharacterId is null || participant.OwnerPlayerId is null
+            || participant.OpponentVitality is not null || participant.NpcResponsePolicy is not null)
         {
             throw new NpcCombatContinuationInvariantException($"Canonical {role} has an invalid investigator shape.");
         }
@@ -146,5 +149,191 @@ internal sealed class NpcCombatTurnDriver
                 NpcCombatActionKind.BeginOpposedExchange,
                 turn.CurrentNpc.ParticipantId.Value,
                 target.ParticipantId.Value);
+    }
+}
+
+internal sealed class CombatContinuationCoordinator(
+    IInternalNpcCombatTurnExecutor executor,
+    NpcCombatTurnDriver driver) : ICombatContinuationCoordinator
+{
+    private readonly IInternalNpcCombatTurnExecutor executor = executor;
+    private readonly NpcCombatTurnDriver driver = driver;
+
+    public async Task<CombatContinuationOutcome> ContinueAsync(MultiplayerGameState entryState)
+    {
+        ArgumentNullException.ThrowIfNull(entryState);
+
+        var maxActions = entryState.Combat?.Order.Count ?? 0;
+        var currentState = entryState;
+        var automaticActions = 0;
+
+        while (true)
+        {
+            EnsureNoPendingDamage(currentState);
+
+            if (currentState.Combat is not { Active: true } session)
+            {
+                return new CombatContinuationOutcome(
+                    currentState,
+                    CombatContinuationStatus.CombatEnded,
+                    automaticActions);
+            }
+
+            var participantsById = CombatContinuationStateValidator.ValidateActiveStructure(currentState);
+            ValidatePendingExchange(currentState, participantsById);
+
+            if (session.PendingExchange is not null)
+            {
+                return new CombatContinuationOutcome(
+                    currentState,
+                    CombatContinuationStatus.WaitingForPlayerResponse,
+                    automaticActions);
+            }
+
+            var currentActor = participantsById[session.Order[session.TurnIndex].Value];
+            if (currentActor.Kind == "investigator")
+            {
+                return new CombatContinuationOutcome(
+                    currentState,
+                    automaticActions == 0
+                        ? CombatContinuationStatus.NoChange
+                        : CombatContinuationStatus.Advanced,
+                    automaticActions);
+            }
+
+            var validatedTurn = CombatContinuationStateValidator.ValidateNpcTurn(currentState);
+            var decision = driver.Select(validatedTurn);
+            if (decision.Kind != NpcCombatActionKind.BeginOpposedExchange
+                || decision.TargetParticipantId is null)
+            {
+                throw new NpcCombatContinuationInvariantException(
+                    "A valid active NPC turn must have an investigator target.");
+            }
+
+            if (automaticActions >= maxActions)
+            {
+                throw new NpcCombatContinuationInvariantException(
+                    "NPC continuation exceeded its canonical action bound.");
+            }
+
+            var result = await executor.BeginNpcOpposedExchangeAsync(new BeginNpcOpposedExchangeCommand(
+                currentState.RoomId,
+                currentState.Revision,
+                decision.NpcParticipantId,
+                decision.TargetParticipantId));
+
+            if (!result.IsSuccess || !result.Changed || result.Value is null)
+            {
+                throw new NpcCombatContinuationInvariantException(
+                    "NPC Begin did not return a successful changed state.");
+            }
+
+            var previousState = currentState;
+            var returnedState = result.Value.State;
+            currentState = returnedState;
+            automaticActions++;
+
+            ValidateBeginResult(
+                previousState,
+                session,
+                decision,
+                returnedState);
+        }
+    }
+
+    private static void EnsureNoPendingDamage(MultiplayerGameState state)
+    {
+        if (state.Combat?.DamageDispositions.Values.Any(disposition => disposition.Status == DamageDispositionStatus.Pending) is true)
+        {
+            throw new NpcCombatContinuationInvariantException(
+                "NPC continuation cannot proceed while combat damage is pending.");
+        }
+    }
+
+    private static void ValidatePendingExchange(
+        MultiplayerGameState state,
+        IReadOnlyDictionary<string, CombatParticipantState> participantsById)
+    {
+        var session = state.Combat!;
+        var pending = session.PendingExchange;
+        if (pending is null)
+        {
+            return;
+        }
+
+        var currentId = session.Order[session.TurnIndex].Value;
+        if (string.IsNullOrWhiteSpace(pending.ExchangeId)
+            || session.DamageDispositions.ContainsKey(pending.ExchangeId)
+            || pending.Round < 1
+            || pending.Round != session.Round
+            || pending.TurnIndex != session.TurnIndex
+            || pending.AttackerParticipantId.Value != currentId
+            || pending.AttackerParticipantId == pending.DefenderParticipantId
+            || !participantsById.TryGetValue(pending.AttackerParticipantId.Value, out var attacker)
+            || !participantsById.TryGetValue(pending.DefenderParticipantId.Value, out var defender)
+            || !attacker.Active
+            || attacker.Side == defender.Side
+            || defender.Kind != "investigator"
+            || !defender.Active
+            || defender.OwnerPlayerId is null
+            || pending.DefenderOwnerPlayerId != defender.OwnerPlayerId
+            || pending.AvailableResponses is not { Count: > 0 }
+            || pending.AvailableResponses.Any(response => !Enum.IsDefined(response))
+            || !pending.AvailableResponses.SequenceEqual(defender.AvailableResponses)
+            || pending.ResponseCountBefore < 0
+            || pending.ResponseCountBefore != session.ResponseCounts.GetValueOrDefault(defender.ParticipantId.Value))
+        {
+            throw new NpcCombatContinuationInvariantException(
+                "Canonical pending exchange does not match the active attacker, defender, owner, and response state.");
+        }
+    }
+
+    private static void ValidateBeginResult(
+        MultiplayerGameState previousState,
+        CombatSession previousSession,
+        NpcCombatTurnDecision decision,
+        MultiplayerGameState returnedState)
+    {
+        EnsureNoPendingDamage(returnedState);
+
+        if (returnedState.RoomId != previousState.RoomId
+            || returnedState.Combat?.CombatId != previousSession.CombatId
+            || returnedState.Revision != previousState.Revision + 1
+            || returnedState.Combat is not { Active: true } returnedSession)
+        {
+            throw new NpcCombatContinuationInvariantException(
+                "NPC Begin returned a state with invalid combat identity or turn progression.");
+        }
+
+        var participantsById = CombatContinuationStateValidator.ValidateActiveStructure(returnedState);
+        if (returnedSession.Round != previousSession.Round
+            || returnedSession.TurnIndex != previousSession.TurnIndex
+            || returnedSession.Order[returnedSession.TurnIndex].Value != decision.NpcParticipantId)
+        {
+            throw new NpcCombatContinuationInvariantException(
+                "NPC Begin returned a state with invalid combat identity or turn progression.");
+        }
+
+        ValidatePendingExchange(returnedState, participantsById);
+        var pending = returnedSession.PendingExchange
+            ?? throw new NpcCombatContinuationInvariantException(
+                "NPC Begin returned without a pending human response.");
+        if (!participantsById.TryGetValue(decision.TargetParticipantId!, out var defender))
+        {
+            throw new NpcCombatContinuationInvariantException(
+                "NPC Begin returned without the selected investigator target.");
+        }
+
+        if (participantsById[decision.NpcParticipantId].Kind != "opponent"
+            || pending.AttackerParticipantId.Value != decision.NpcParticipantId
+            || pending.DefenderParticipantId.Value != decision.TargetParticipantId
+            || pending.DefenderOwnerPlayerId != defender.OwnerPlayerId
+            || !pending.AvailableResponses.SequenceEqual(defender.AvailableResponses)
+            || pending.ResponseCountBefore != previousSession.ResponseCounts.GetValueOrDefault(decision.TargetParticipantId)
+            || pending.CreatedRevision != previousState.Revision)
+        {
+            throw new NpcCombatContinuationInvariantException(
+                "NPC Begin returned a pending exchange with invalid attacker, defender, owner, response, or revision data.");
+        }
     }
 }

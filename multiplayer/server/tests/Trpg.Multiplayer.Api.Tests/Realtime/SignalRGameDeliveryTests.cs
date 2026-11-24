@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Text.Json;
 using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Http.Connections;
@@ -12,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Trpg.Multiplayer.Api.Gameplay;
 using Trpg.Multiplayer.Api.Realtime;
+using Trpg.Multiplayer.Api.Rooms;
 using Xunit;
 
 namespace Trpg.Multiplayer.Api.Tests.Realtime;
@@ -22,6 +24,218 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     private static readonly TimeSpan EventTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan IsolationTimeout = TimeSpan.FromSeconds(1);
     private readonly List<HubConnection> connections = [];
+
+    [Fact]
+    public async Task NpcCombat_LostHttpSuccessThenOldRevisionRetryReplaysNeitherPassNorBegin()
+    {
+        using var app = CreateDeterministicFactory([], [], ObserveContinuation);
+        var setup = await CreatePlayerCombatSetupAsync(app, includeSecondInvestigator: false);
+        var request = new { expectedGameRevision = 2, actorCharacterId = setup.ActorCharacterId };
+        var delivery = await ObserveCombatIntentAsync(app, setup, 2, "pass", setup.Room.PlayerSessionToken, request, 2);
+        AssertDeliveryRevisions(delivery, [3L, 4L]);
+        Assert.Equal(delivery.ExchangeId, delivery.Actor[^1].Snapshot.Combat!.ViewerActions!.PendingResponse!.ExchangeId);
+        Assert.All(delivery.Defender, item => Assert.Null(item.Snapshot.Combat));
+        var store = app.Services.GetRequiredService<IGameStateStore>();
+        Assert.True(store.TryGet(setup.Room.RoomId, out var committed));
+        var tracker = app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>();
+        var publications = tracker.GetPublishedRevisions().ToArray();
+
+        // Model the client not receiving/remembering the successful response: resend the old intent unchanged.
+        using var retry = await PostAuthorizedAsync($"/api/rooms/{setup.Room.RoomId}/game/combat/pass",
+            setup.Room.PlayerSessionToken, request, app);
+
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+        using var body = JsonDocument.Parse(await retry.Content.ReadAsStringAsync());
+        Assert.Equal("stale_game_revision", body.RootElement.GetProperty("code").GetString());
+        Assert.Equal(4, body.RootElement.GetProperty("currentGameRevision").GetInt64());
+        Assert.True(store.TryGet(setup.Room.RoomId, out var retained));
+        Assert.Same(committed, retained);
+        Assert.Equal(delivery.ExchangeId, retained!.Combat!.PendingExchange!.ExchangeId);
+        Assert.Equal(publications, tracker.GetPublishedRevisions());
+        var continuation = (ObservedContinuation)app.Services.GetRequiredService<ICombatContinuationCoordinator>();
+        Assert.Single(continuation.Entries);
+        Assert.Single(continuation.Outcomes);
+    }
+
+    [Fact]
+    public async Task NpcCombat_PartialPassThenBeginPreCommitFailureRetainsOnlyThePlayerPass()
+    {
+        var store = new FailingCombatStateStore { RejectNpcBegin = true };
+        using var app = CreateDeterministicFactory([], [], services =>
+        {
+            services.RemoveAll<IGameStateStore>();
+            services.AddSingleton<IGameStateStore>(store);
+            ObserveContinuation(services);
+        });
+        var setup = await CreatePlayerCombatSetupAsync(app, includeSecondInvestigator: false);
+        var tracker = app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>();
+        var baseline = tracker.GetPublishedRevisions().Count;
+        var request = new { expectedGameRevision = 2, actorCharacterId = setup.ActorCharacterId };
+
+        using var response = await PostAuthorizedAsync($"/api/rooms/{setup.Room.RoomId}/game/combat/pass",
+            setup.Room.PlayerSessionToken, request, app);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Equal("{\"code\":\"combat_consistency_failure\"}", await response.Content.ReadAsStringAsync());
+        Assert.True(store.TryGet(setup.Room.RoomId, out var retained));
+        Assert.Equal(3, retained!.Revision);
+        Assert.Same(tracker.GetCommittedState(3), retained);
+        Assert.Null(retained.Combat!.PendingExchange);
+        Assert.Equal("opponent:0", retained.Combat.Order[retained.Combat.TurnIndex].Value);
+        Assert.Equal(1, retained.Combat.ActionCounts[$"character:{setup.ActorCharacterId}"]);
+        Assert.Empty(retained.Combat.ResponseCounts);
+        Assert.Empty(retained.Combat.History);
+        Assert.Empty(retained.Combat.DamageDispositions);
+        Assert.Equal(1, store.NpcBeginAttempts);
+        Assert.Equal([3L], tracker.GetPublishedRevisions().Skip(baseline));
+        var continuation = (ObservedContinuation)app.Services.GetRequiredService<ICombatContinuationCoordinator>();
+        Assert.Same(retained, Assert.Single(continuation.Entries));
+        Assert.Empty(continuation.Outcomes);
+
+        using var retry = await PostAuthorizedAsync($"/api/rooms/{setup.Room.RoomId}/game/combat/pass",
+            setup.Room.PlayerSessionToken, request, app);
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+        Assert.True(store.TryGet(setup.Room.RoomId, out var afterRetry));
+        Assert.Same(retained, afterRetry);
+        Assert.Equal(1, store.NpcBeginAttempts);
+        Assert.Single(continuation.Entries);
+        Assert.Equal([3L], tracker.GetPublishedRevisions().Skip(baseline));
+    }
+
+    [Theory]
+    [InlineData("application")]
+    [InlineData("publish")]
+    [InlineData("projection")]
+    public async Task NpcCombat_PartialBeginCommitSurvivesLaterFailureWithoutReplay(string failureStage)
+    {
+        using var app = CreateDeterministicFactory([], [], services =>
+        {
+            services.RemoveAll<IGameCoordinator>();
+            services.AddSingleton<IGameCoordinator>(provider =>
+            {
+                var proxy = DispatchProxy.Create<IGameCoordinator, FinalProjectionFailureProxy>();
+                ((FinalProjectionFailureProxy)proxy).Inner = provider.GetRequiredService<GameCoordinator>();
+                return proxy;
+            });
+            ObserveContinuation(services);
+        });
+        var setup = await CreatePlayerCombatSetupAsync(app, includeSecondInvestigator: false);
+        var projection = (FinalProjectionFailureProxy)app.Services.GetRequiredService<IGameCoordinator>();
+        var continuation = (ObservedContinuation)app.Services.GetRequiredService<ICombatContinuationCoordinator>();
+        var tracker = app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>();
+        if (failureStage == "projection") projection.FailOnProjectionCall = projection.ProjectionCalls + 2;
+        if (failureStage == "application") continuation.FailAfterOutcome = true;
+        if (failureStage == "publish") tracker.FailAfterPublishedRevision = 4;
+        var baseline = tracker.GetPublishedRevisions().Count;
+        var request = new { expectedGameRevision = 2, actorCharacterId = setup.ActorCharacterId };
+
+        using var response = await PostAuthorizedAsync($"/api/rooms/{setup.Room.RoomId}/game/combat/pass",
+            setup.Room.PlayerSessionToken, request, app);
+
+        Assert.Equal(failureStage == "projection" ? HttpStatusCode.NotFound : HttpStatusCode.InternalServerError, response.StatusCode);
+        var store = app.Services.GetRequiredService<IGameStateStore>();
+        Assert.True(store.TryGet(setup.Room.RoomId, out var retained));
+        Assert.Same(tracker.GetCommittedState(4), retained);
+        Assert.Equal(4, retained!.Revision);
+        var pending = Assert.IsType<PendingCombatExchange>(retained.Combat!.PendingExchange);
+        Assert.Equal("opponent:0", pending.AttackerParticipantId.Value);
+        Assert.Equal($"character:{setup.ActorCharacterId}", pending.DefenderParticipantId.Value);
+        Assert.Equal(3, pending.CreatedRevision);
+        Assert.Equal([3L, 4L], tracker.GetPublishedRevisions().Skip(baseline));
+        Assert.Equal(1, retained.Combat.ActionCounts[$"character:{setup.ActorCharacterId}"]);
+        Assert.Empty(retained.Combat.ResponseCounts);
+        Assert.Empty(retained.Combat.History);
+        Assert.Empty(retained.Combat.DamageDispositions);
+        Assert.Single(continuation.Entries);
+        if (failureStage == "publish") Assert.Empty(continuation.Outcomes);
+        else Assert.Same(retained, Assert.Single(continuation.Outcomes).State);
+
+        using var retry = await PostAuthorizedAsync($"/api/rooms/{setup.Room.RoomId}/game/combat/pass",
+            setup.Room.PlayerSessionToken, request, app);
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+        Assert.True(store.TryGet(setup.Room.RoomId, out var afterRetry));
+        Assert.Same(retained, afterRetry);
+        Assert.Single(continuation.Entries);
+        Assert.Equal([3L, 4L], tracker.GetPublishedRevisions().Skip(baseline));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NpcCombat_PartialHumanResolveThenDamageFailureKeepsPendingDispositionWithoutReroll(bool afterRng)
+    {
+        var store = new FailingCombatStateStore { RejectDamageConsumption = afterRng };
+        using var app = CreateDeterministicFactory([30, 100], afterRng ? [2] : [], services =>
+        {
+            services.RemoveAll<IGameStateStore>();
+            services.AddSingleton<IGameStateStore>(store);
+            services.RemoveAll<IInternalCombatResolutionCoordinator>();
+            services.AddSingleton<IInternalCombatResolutionCoordinator>(provider =>
+            {
+                var proxy = DispatchProxy.Create<IInternalCombatResolutionCoordinator, DamageFailureProxy>();
+                var failure = (DamageFailureProxy)proxy;
+                failure.Inner = provider.GetRequiredService<GameCoordinator>();
+                failure.FailBeforeDamage = !afterRng;
+                return proxy;
+            });
+            ObserveContinuation(services);
+        });
+        var setup = await CreatePlayerCombatSetupAsync(app, includeSecondInvestigator: false);
+        var begin = await ObserveCombatIntentAsync(app, setup, 2, "pass", setup.Room.PlayerSessionToken,
+            new { expectedGameRevision = 2, actorCharacterId = setup.ActorCharacterId }, 2);
+        AssertDeliveryRevisions(begin, [3L, 4L]);
+        var tracker = app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>();
+        var baseline = tracker.GetPublishedRevisions().Count;
+        var request = new { expectedGameRevision = 4, exchangeId = begin.ExchangeId, response = "dodge" };
+
+        using var response = await PostAuthorizedAsync($"/api/rooms/{setup.Room.RoomId}/game/combat/respond",
+            setup.Room.PlayerSessionToken, request, app);
+
+        Assert.Equal(afterRng ? HttpStatusCode.InternalServerError : HttpStatusCode.Conflict, response.StatusCode);
+        if (afterRng)
+        {
+            Assert.Equal("{\"code\":\"combat_consistency_failure\"}", await response.Content.ReadAsStringAsync());
+            Assert.Null(response.Headers.RetryAfter);
+        }
+        Assert.True(store.TryGet(setup.Room.RoomId, out var retained));
+        Assert.Same(tracker.GetCommittedState(5), retained);
+        Assert.Equal(5, retained!.Revision);
+        Assert.Null(retained.Combat!.PendingExchange);
+        Assert.Equal(begin.ExchangeId, retained.Combat.LastExchange!.ExchangeId);
+        Assert.Equal(begin.ExchangeId, Assert.Single(retained.Combat.History).ExchangeId);
+        Assert.Equal(2, retained.Combat.Round);
+        Assert.Equal(0, retained.Combat.LastExchange.ResponseCountBefore);
+        Assert.Equal(CombatResponse.Dodge, retained.Combat.LastExchange.Response);
+        Assert.Empty(retained.Combat.ResponseCounts); // Resolve wrapped and reset per-round counters.
+        var disposition = Assert.Single(retained.Combat.DamageDispositions);
+        Assert.Equal(begin.ExchangeId, disposition.Key);
+        Assert.Equal(DamageDispositionStatus.Pending, disposition.Value.Status);
+        Assert.Null(disposition.Value.Result);
+        Assert.Equal(12, retained.Characters.Single(character => character.CharacterId == setup.ActorCharacterId).Health.CurrentHp);
+        Assert.Equal([5L], tracker.GetPublishedRevisions().Skip(baseline));
+        var damage = (DamageFailureProxy)app.Services.GetRequiredService<IInternalCombatResolutionCoordinator>();
+        var dice = (SequenceDiceRoller)app.Services.GetRequiredService<IDiceRoller>();
+        Assert.Equal(1, damage.DamageCalls);
+        Assert.Equal(afterRng ? 1 : 0, store.DamageConsumptionAttempts);
+        Assert.Equal(2, dice.PercentileCalls);
+        Assert.Equal(afterRng ? 1 : 0, dice.GenericCalls);
+        var continuation = (ObservedContinuation)app.Services.GetRequiredService<ICombatContinuationCoordinator>();
+        Assert.Single(continuation.Entries); // Only the earlier Player Pass continued.
+
+        using var retry = await PostAuthorizedAsync($"/api/rooms/{setup.Room.RoomId}/game/combat/respond",
+            setup.Room.PlayerSessionToken, request, app);
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+        using var stale = JsonDocument.Parse(await retry.Content.ReadAsStringAsync());
+        Assert.Equal("stale_game_revision", stale.RootElement.GetProperty("code").GetString());
+        Assert.Equal(5, stale.RootElement.GetProperty("currentGameRevision").GetInt64());
+        Assert.True(store.TryGet(setup.Room.RoomId, out var afterRetry));
+        Assert.Same(retained, afterRetry);
+        Assert.Equal(1, damage.DamageCalls);
+        Assert.Equal(2, dice.PercentileCalls);
+        Assert.Equal(afterRng ? 1 : 0, dice.GenericCalls);
+        Assert.Single(continuation.Entries);
+        Assert.Equal([5L], tracker.GetPublishedRevisions().Skip(baseline));
+    }
 
     [Fact]
     public async Task InitializeAndCheck_DeliverViewerSafeSnapshotsAndSemanticEventToEveryAttachedPlayer()
@@ -546,47 +760,383 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     }
 
     [Fact]
-    public async Task PlayerMeleeAttack_NpcDamage_PublishesBeginResolveDamageOnlyAfterEachCommitInRevisionOrder()
+    public async Task PlayerCombatContinuation_MeleeNpcDamage_PublishesBeginResolveDamageAndContinuationInRevisionOrder()
     {
         var delivery = await RunNpcMeleeAttackAsync([1, 100], [2]);
 
-        Assert.Equal([3L, 4L, 5L], delivery.Actor.Select(item => item.Snapshot.Revision));
-        Assert.All(delivery.Actor, item => Assert.True(item.Committed));
-        Assert.All(delivery.Actor, item => Assert.True(item.Snapshot.Revision > delivery.RequestRevision));
-        Assert.Equal(3, delivery.Actor.Select(item => item.Snapshot.Revision).Distinct().Count());
-        Assert.Equal(delivery.HttpSnapshot.Revision, delivery.Actor[^1].Snapshot.Revision);
+        AssertDeliveryRevisions(delivery, [3L, 4L, 5L, 6L]);
+        AssertMeleeThenNpcBegin(delivery, damage: true);
     }
 
     [Fact]
-    public async Task PlayerMeleeAttack_NpcNoDamage_PublishesBeginAndResolveExactlyOnce()
+    public async Task PlayerPassThenNpcBegin_PublishesNPlusOneThenNPlusTwoExactlyOnce()
+    {
+        using var isolatedFactory = CreateDeterministicFactory([], []);
+        var setup = await CreatePlayerCombatSetupAsync(isolatedFactory, includeSecondInvestigator: false);
+        var notifier = isolatedFactory.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>();
+        var publicationBaseline = notifier.GetPublishedRevisions().Count;
+        var actorConnection = await AttachAsync(setup.Room.PlayerSessionToken, isolatedFactory);
+        var observerConnection = await AttachAsync(setup.Observer.PlayerSessionToken, isolatedFactory);
+        var actorSnapshots = new ConcurrentQueue<GameSnapshot>();
+        var observerSnapshots = new ConcurrentQueue<GameSnapshot>();
+        var actorComplete = NewCompletion();
+        var observerComplete = NewCompletion();
+
+        Register(actorConnection, actorSnapshots, actorComplete);
+        Register(observerConnection, observerSnapshots, observerComplete);
+
+        using var response = await PostAuthorizedAsync(
+            $"/api/rooms/{setup.Room.RoomId}/game/combat/pass",
+            setup.Room.PlayerSessionToken,
+            new
+            {
+                expectedGameRevision = 2,
+                actorCharacterId = setup.ActorCharacterId
+            },
+            isolatedFactory);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var httpSnapshot = Assert.IsType<GameSnapshot>(await response.Content.ReadFromJsonAsync<GameSnapshot>());
+
+        await Task.WhenAll(
+            actorComplete.Task.WaitAsync(EventTimeout),
+            observerComplete.Task.WaitAsync(EventTimeout));
+
+        Assert.Equal(4, httpSnapshot.Revision);
+        Assert.Equal([3L, 4L], actorSnapshots.Select(snapshot => snapshot.Revision));
+        Assert.Equal([3L, 4L], observerSnapshots.Select(snapshot => snapshot.Revision));
+        Assert.All(actorSnapshots, snapshot => Assert.NotNull(snapshot.Combat));
+        Assert.All(observerSnapshots, snapshot => Assert.Null(snapshot.Combat));
+
+        var publishedRevisions = notifier.GetPublishedRevisions().Skip(publicationBaseline).ToArray();
+        Assert.Equal([3L, 4L], publishedRevisions);
+        Assert.Equal(2, publishedRevisions.Length);
+
+        foreach (var snapshot in actorSnapshots.Concat(observerSnapshots))
+        {
+            var json = JsonSerializer.Serialize(snapshot);
+            foreach (var forbidden in new[]
+            {
+                "NpcResponsePolicy", "ResponseAllowance", "AttackerCheck", "DefenderCheck",
+                "RawRolls", "DamageDispositions", "DyingSchedule", "History", "SourceId", "Provenance"
+            })
+            {
+                Assert.DoesNotContain(forbidden, json, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        void Register(
+            HubConnection connection,
+            ConcurrentQueue<GameSnapshot> snapshots,
+            TaskCompletionSource completion)
+        {
+            connection.On<GameSnapshot>("GameSnapshot", snapshot =>
+            {
+                if (snapshot.Revision < 3)
+                {
+                    return;
+                }
+
+                snapshots.Enqueue(snapshot);
+                if (snapshots.Count >= 2)
+                {
+                    completion.TrySetResult();
+                }
+            });
+        }
+    }
+
+    [Fact]
+    public async Task PlayerCombatContinuation_MeleeNpcNoDamage_PublishesBeginResolveAndContinuationExactlyOnce()
     {
         var delivery = await RunNpcMeleeAttackAsync([100, 1], []);
 
-        Assert.Equal([3L, 4L], delivery.Actor.Select(item => item.Snapshot.Revision));
-        Assert.All(delivery.Actor, item => Assert.True(item.Committed));
-        Assert.Equal(4, delivery.HttpSnapshot.Revision);
-        Assert.Null(delivery.HttpSnapshot.Combat!.LastDamage);
+        AssertDeliveryRevisions(delivery, [3L, 4L, 5L]);
+        AssertMeleeThenNpcBegin(delivery, damage: false);
     }
 
     [Fact]
-    public async Task PlayerMeleeAttack_HumanDefender_PublishesBeginOnlyWithViewerSpecificAffordances()
+    public async Task PlayerCombatContinuation_HumanBeginPublishesThePendingExchangeToAllViewersOnce()
     {
-        var delivery = await RunHumanDefenderMeleeAttackAsync();
+        using var app = CreateDeterministicFactory([], [], ObserveContinuation);
+        var setup = await CreatePlayerCombatSetupAsync(app, includeSecondInvestigator: true);
+        var delivery = await BeginNpcAttackAgainstDefenderAsync(app, setup);
 
-        var actor = Assert.Single(delivery.Actor);
-        var defender = Assert.Single(delivery.Defender);
-        var observer = Assert.Single(delivery.Nonparticipant);
+        AssertDeliveryRevisions(delivery, [4L, 5L]);
+        Assert.Equal(delivery.ExchangeId, delivery.Defender[^1].Snapshot.Combat!.ViewerActions!.PendingResponse!.ExchangeId);
+        Assert.Null(delivery.Actor[^1].Snapshot.Combat!.ViewerActions);
+        Assert.Null(delivery.Nonparticipant[^1].Snapshot.Combat);
+        var continuation = Assert.IsType<ObservedContinuation>(app.Services.GetRequiredService<ICombatContinuationCoordinator>());
+        Assert.Equal(2, continuation.Entries.Count);
+        var entry = continuation.Entries[^1];
+        Assert.Same(app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>().GetCommittedState(4), entry);
+        var outcome = continuation.Outcomes[^1];
+        Assert.Same(app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>().GetCommittedState(5), outcome.State);
+        Assert.Equal(CombatContinuationStatus.WaitingForPlayerResponse, outcome.Status);
+        Assert.Equal(1, outcome.AutomaticActions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlayerCombatContinuation_RespondToHumanPublishesResolveAndOptionalDamage(bool damage)
+    {
+        using var app = CreateDeterministicFactory(damage ? [1, 100] : [100, 1], damage ? [2] : []);
+        var setup = await CreatePlayerCombatSetupAsync(app, includeSecondInvestigator: true);
+        var begin = await BeginNpcAttackAgainstDefenderAsync(app, setup);
+        AssertDeliveryRevisions(begin, [4L, 5L]);
+
+        var delivery = await ObserveCombatIntentAsync(app, setup, 5, "respond",
+            setup.Defender.PlayerSessionToken,
+            new { expectedGameRevision = 5, exchangeId = begin.ExchangeId, response = "dodge" },
+            damage ? 2 : 1);
+
+        AssertDeliveryRevisions(delivery, damage ? [6L, 7L] : [6L], defenderRequested: true);
+        Assert.All(delivery.Defender, item => Assert.Null(item.Snapshot.Combat!.Pending));
+        Assert.Equal(damage, delivery.Defender[0].Snapshot.Combat!.LastExchange!.DispositionPending);
+        Assert.False(delivery.HttpSnapshot.Combat!.LastExchange!.DispositionPending);
+        Assert.Equal(
+            damage ? $"character:{setup.ActorCharacterId}" : $"character:{setup.DefenderCharacterId}",
+            delivery.HttpSnapshot.Combat.CurrentActorParticipantId);
+        Assert.Equal(!damage, delivery.HttpSnapshot.Combat.ViewerActions is not null);
+        if (damage)
+        {
+            Assert.Equal($"character:{setup.DefenderCharacterId}", delivery.HttpSnapshot.Combat.LastDamage!.TargetParticipantId);
+            var defender = Assert.Single(delivery.HttpSnapshot.Characters, character =>
+                character.CharacterId == setup.DefenderCharacterId);
+            Assert.True(defender.Health!.CurrentHp < 12);
+        }
+        else
+        {
+            Assert.Null(delivery.HttpSnapshot.Combat.LastDamage);
+        }
+    }
+
+    [Fact]
+    public async Task PlayerCombatContinuation_RespondFightBackDefeatsNpcAndWrapsOnce()
+    {
+        using var app = CreateDeterministicFactory([100, 1], [3]);
+        var setup = await CreatePlayerCombatSetupAsync(app, includeSecondInvestigator: true, npcDex: 60, npcHp: 2);
+        var npcBegin = await BeginNpcAttackAgainstDefenderAsync(app, setup);
+        AssertDeliveryRevisions(npcBegin, [4L, 5L]);
+        Assert.Equal("opponent:0", npcBegin.Actor[^1].Snapshot.Combat!.CurrentActorParticipantId);
+        Assert.Null(npcBegin.Actor[^1].Snapshot.Combat!.ViewerActions);
+        Assert.Equal(npcBegin.ExchangeId, npcBegin.Defender[^1].Snapshot.Combat!.ViewerActions!.PendingResponse!.ExchangeId);
+
+        var delivery = await ObserveCombatIntentAsync(app, setup, 5, "respond", setup.Defender.PlayerSessionToken,
+            new { expectedGameRevision = 5, exchangeId = npcBegin.ExchangeId, response = "fight_back" }, 2);
+
+        AssertDeliveryRevisions(delivery, [6L, 7L], defenderRequested: true);
+        Assert.False(delivery.HttpSnapshot.Combat!.Active);
+        Assert.True(app.Services.GetRequiredService<IGameStateStore>().TryGet(setup.Room.RoomId, out var endedState));
+        Assert.Equal("opposition_defeated", endedState!.Combat!.EndReason);
+        Assert.True(delivery.HttpSnapshot.Combat.LastDamage!.TargetDefeated);
+        Assert.Equal("opponent:0", delivery.HttpSnapshot.Combat.LastDamage.TargetParticipantId);
+        Assert.Equal(npcBegin.ExchangeId, delivery.HttpSnapshot.Combat.LastDamage.ExchangeId);
+        Assert.Null(delivery.HttpSnapshot.Combat.Pending);
+    }
+
+    [Theory]
+    [InlineData(null, 12)]
+    [InlineData(CombatDamageOutcome.TargetAlreadyIneligible, 12)]
+    [InlineData(CombatDamageOutcome.Applied, 12)]
+    [InlineData(CombatDamageOutcome.Applied, 2)]
+    public async Task PlayerCombatContinuation_LastInvestigatorDiesAtRoundWrap(
+        CombatDamageOutcome? damageOutcome,
+        int npcHp)
+    {
+        var fightBack = damageOutcome == CombatDamageOutcome.Applied;
+        using var app = CreateDeterministicFactory(
+            damageOutcome == CombatDamageOutcome.TargetAlreadyIneligible ? [100, 1, 1, 100, 100] : [100, 1, 100, 1, 100],
+            fightBack ? [2] : [],
+            ObserveContinuation);
+        var setup = await CreatePlayerCombatSetupAsync(app, includeSecondInvestigator: false, npcHp: npcHp, actorStartsDying: true);
+        var tracker = app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>();
+        var baseline = tracker.GetPublishedRevisions().Count;
+        var combatPath = $"/api/rooms/{setup.Room.RoomId}/game/combat";
+        string token = setup.Room.PlayerSessionToken;
+
+        var firstBegin = await PassAsync(3, 5);
+        using var firstResponse = await PostAuthorizedAsync($"{combatPath}/respond", token,
+            new { expectedGameRevision = 5, exchangeId = firstBegin.ExchangeId, response = "dodge" }, app);
+        Assert.Equal(HttpStatusCode.OK, firstResponse.StatusCode);
+        var firstWrap = Assert.IsType<MultiplayerGameState>(tracker.GetCommittedState(6));
+        Assert.Equal(2, firstWrap.Combat!.Round);
+        Assert.True(firstWrap.Combat.Active);
+        Assert.True(firstWrap.Characters.Single(character => character.CharacterId == setup.ActorCharacterId).Health.Dying);
+
+        var secondBegin = await PassAsync(6, 8);
+        using var secondResponse = await PostAuthorizedAsync($"{combatPath}/respond", token,
+            new { expectedGameRevision = 8, exchangeId = secondBegin.ExchangeId, response = fightBack ? "fight_back" : "dodge" }, app);
+
+        var resolved = Assert.IsType<MultiplayerGameState>(tracker.GetCommittedState(9));
+        var resolvedCombat = Assert.IsType<CombatSession>(resolved.Combat);
+        Assert.Equal(3, resolvedCombat.Round);
+        Assert.Null(resolvedCombat.PendingExchange);
+        Assert.True(resolved.Characters.Single(character => character.CharacterId == setup.ActorCharacterId).Health.Dead);
+        Assert.DoesNotContain(resolvedCombat.Participants, participant => participant.Side == "investigator" && participant.Active);
+        Assert.DoesNotContain(setup.ActorCharacterId, resolvedCombat.DyingSchedule.Keys);
+        if (damageOutcome is not null)
+        {
+            Assert.True(resolvedCombat.Active);
+            Assert.Equal(DamageDispositionStatus.Pending, Assert.Single(resolvedCombat.DamageDispositions).Value.Status);
+        }
+        else
+        {
+            Assert.Empty(resolvedCombat.DamageDispositions);
+        }
+
+        var finalRevision = damageOutcome is null ? 9L : 10L;
+        var final = Assert.IsType<MultiplayerGameState>(tracker.GetCommittedState(finalRevision));
+        var finalCombat = Assert.IsType<CombatSession>(final.Combat);
+        Assert.True(secondResponse.StatusCode == HttpStatusCode.OK,
+            $"Respond returned {(int)secondResponse.StatusCode}: {await secondResponse.Content.ReadAsStringAsync()}. " +
+            $"Revision {finalRevision}, round {finalCombat.Round}, Combat.Active={finalCombat.Active}.");
+        Assert.False(finalCombat.Active);
+        Assert.Equal("investigators_defeated", finalCombat.EndReason);
+        Assert.NotNull(finalCombat.EndedAt);
+        Assert.Equal(3, finalCombat.Round);
+        Assert.Null(finalCombat.PendingExchange);
+
+        if (damageOutcome is not null)
+        {
+            var consumed = Assert.Single(finalCombat.DamageDispositions);
+            Assert.Equal(secondBegin.ExchangeId, consumed.Key);
+            Assert.Equal(DamageDispositionStatus.Consumed, consumed.Value.Status);
+            Assert.Equal(damageOutcome.Value, consumed.Value.Result!.Outcome);
+            Assert.Equal(fightBack ? 2 : 0, consumed.Value.Result.NetDamage);
+            if (fightBack)
+            {
+                var npc = Assert.Single(finalCombat.Participants, participant => participant.ParticipantId.Value == "opponent:0");
+                Assert.Equal(npcHp - 2, npc.OpponentVitality!.CurrentHp);
+                Assert.Equal(npcHp > 2, npc.Active);
+                Assert.Equal(npcHp == 2, consumed.Value.Result.TargetDefeated);
+            }
+
+            var replay = await app.Services.GetRequiredService<IInternalCombatResolutionCoordinator>()
+                .ResolveCombatDamageAsync(new ResolveCombatDamageCommand(setup.Room.RoomId, 9, secondBegin.ExchangeId));
+            Assert.True(replay.IsSuccess);
+            Assert.False(replay.Changed);
+            Assert.Same(final, replay.Value!.State);
+            Assert.Same(consumed.Value.Result, replay.Value.Damage);
+        }
+
+        var snapshot = Assert.IsType<GameSnapshot>(await secondResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+        Assert.Equal(finalRevision, snapshot.Revision);
+        Assert.False(snapshot.Combat!.Active);
+        Assert.Equal(damageOutcome is null ? [4L, 5L, 6L, 7L, 8L, 9L] : new[] { 4L, 5L, 6L, 7L, 8L, 9L, 10L },
+            tracker.GetPublishedRevisions().Skip(baseline));
+        var continuation = Assert.IsType<ObservedContinuation>(app.Services.GetRequiredService<ICombatContinuationCoordinator>());
+        Assert.Same(final, continuation.Entries[^1]);
+        var outcome = continuation.Outcomes[^1];
+        Assert.Equal(CombatContinuationStatus.CombatEnded, outcome.Status);
+        Assert.Equal(0, outcome.AutomaticActions);
+        Assert.Same(final, outcome.State);
+        var dice = Assert.IsType<SequenceDiceRoller>(app.Services.GetRequiredService<IDiceRoller>());
+        Assert.Equal(5, dice.PercentileCalls);
+        Assert.Equal(fightBack ? 1 : 0, dice.GenericCalls);
+
+        async Task<PendingCombatExchange> PassAsync(long expectedRevision, long beginRevision)
+        {
+            using var response = await PostAuthorizedAsync($"{combatPath}/pass", token,
+                new { expectedGameRevision = expectedRevision, actorCharacterId = setup.ActorCharacterId }, app);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var begin = Assert.IsType<MultiplayerGameState>(tracker.GetCommittedState(beginRevision));
+            return Assert.IsType<PendingCombatExchange>(begin.Combat!.PendingExchange);
+        }
+    }
+
+    [Fact]
+    public async Task PlayerCombatContinuation_RespondPublishesNpcBeginAfterCommittedDamage()
+    {
+        using var app = CreateDeterministicFactory([1, 100], [2]);
+        var setup = await CreatePlayerCombatSetupAsync(
+            app, includeSecondInvestigator: true, npcDex: 75, includeSecondOpponent: true);
+        var begin = await BeginNpcAttackAgainstDefenderAsync(app, setup);
+        AssertDeliveryRevisions(begin, [4L, 5L]);
+
+        var delivery = await ObserveCombatIntentAsync(app, setup, 5, "respond",
+            setup.Defender.PlayerSessionToken,
+            new { expectedGameRevision = 5, exchangeId = begin.ExchangeId, response = "dodge" }, 3);
+
+        AssertDeliveryRevisions(delivery, [6L, 7L, 8L], defenderRequested: true);
+        Assert.True(delivery.Defender[0].Snapshot.Combat!.LastExchange!.DispositionPending);
+        Assert.Null(delivery.Defender[1].Snapshot.Combat!.Pending);
+        Assert.Equal(begin.ExchangeId, delivery.Defender[1].Snapshot.Combat!.LastDamage!.ExchangeId);
+        Assert.Equal("opponent:1", delivery.HttpSnapshot.Combat!.CurrentActorParticipantId);
+        Assert.Equal("observer", delivery.HttpSnapshot.Combat.Pending!.Role);
+        Assert.Null(delivery.HttpSnapshot.Combat.ViewerActions);
+        Assert.NotEqual(begin.ExchangeId, delivery.ExchangeId);
+        Assert.Equal(delivery.ExchangeId, delivery.Actor[^1].Snapshot.Combat!.ViewerActions!.PendingResponse!.ExchangeId);
+    }
+
+    [Fact]
+    public async Task PlayerCombatContinuation_FinalProjectionFailureRetainsNpcBeginWithoutReplay()
+    {
+        using var app = CreateDeterministicFactory([1, 100], [2], services =>
+        {
+            services.RemoveAll<IGameCoordinator>();
+            services.AddSingleton<IGameCoordinator>(provider =>
+            {
+                var proxy = DispatchProxy.Create<IGameCoordinator, FinalProjectionFailureProxy>();
+                ((FinalProjectionFailureProxy)proxy).Inner = provider.GetRequiredService<GameCoordinator>();
+                return proxy;
+            });
+            ObserveContinuation(services);
+        });
+        var setup = await CreatePlayerCombatSetupAsync(app, includeSecondInvestigator: false);
+        var projection = (FinalProjectionFailureProxy)app.Services.GetRequiredService<IGameCoordinator>();
+        var projectionBaseline = projection.ProjectionCalls;
+        projection.FailOnProjectionCall = projectionBaseline + 2;
+        var notifier = app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>();
+        var baseline = notifier.GetPublishedRevisions().Count;
+        using var response = await PostAuthorizedAsync(
+            $"/api/rooms/{setup.Room.RoomId}/game/combat/melee-attack", setup.Room.PlayerSessionToken,
+            new { expectedGameRevision = 2, actorCharacterId = setup.ActorCharacterId, targetParticipantId = setup.TargetParticipantId },
+            app);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(projectionBaseline + 2, projection.ProjectionCalls);
+        Assert.Equal([3L, 4L, 5L, 6L], notifier.GetPublishedRevisions().Skip(baseline));
+        var continuation = Assert.IsType<ObservedContinuation>(app.Services.GetRequiredService<ICombatContinuationCoordinator>());
+        Assert.Same(notifier.GetCommittedState(5), Assert.Single(continuation.Entries));
+        var outcome = Assert.Single(continuation.Outcomes);
+        Assert.Equal(CombatContinuationStatus.WaitingForPlayerResponse, outcome.Status);
+        Assert.Equal(1, outcome.AutomaticActions);
+        var stateAtPublish = Assert.IsType<MultiplayerGameState>(notifier.GetCommittedState(6));
+        Assert.Same(stateAtPublish, outcome.State);
+        var store = app.Services.GetRequiredService<IGameStateStore>();
+        Assert.True(store.TryGet(setup.Room.RoomId, out var retained));
+        Assert.Same(stateAtPublish, retained);
+        var combat = retained!.Combat!;
+        var pending = Assert.IsType<PendingCombatExchange>(combat.PendingExchange);
+        Assert.Equal("opponent:0", pending.AttackerParticipantId.Value);
+        Assert.Equal($"character:{setup.ActorCharacterId}", pending.DefenderParticipantId.Value);
+        Assert.Equal(5, pending.CreatedRevision);
+        var playerBegin = notifier.GetCommittedState(3)!.Combat!.PendingExchange!;
+        Assert.Equal(playerBegin.ExchangeId, Assert.Single(combat.History).ExchangeId);
+        Assert.Equal(DamageDispositionStatus.Consumed, Assert.Single(combat.DamageDispositions).Value.Status);
+        Assert.NotEqual(playerBegin.ExchangeId, pending.ExchangeId);
+    }
+
+    [Fact]
+    public async Task NpcAttack_HumanInvestigator_PublishesOwnerOnlyPendingResponse()
+    {
+        var delivery = await RunNpcAttackAgainstHumanInvestigatorAsync();
+
+        var actor = delivery.Actor[^1];
+        var defender = delivery.Defender[^1];
+        var observer = delivery.Nonparticipant[^1];
         Assert.True(actor.Committed);
         Assert.True(defender.Committed);
         Assert.True(observer.Committed);
-        Assert.Equal(3, actor.Snapshot.Revision);
-        Assert.Null(actor.Snapshot.Combat!.ViewerActions?.PendingResponse);
+        Assert.Equal(5, actor.Snapshot.Revision);
+        Assert.Null(actor.Snapshot.Combat!.ViewerActions);
         var pendingResponse = Assert.IsType<CombatPendingResponseSnapshot>(
             defender.Snapshot.Combat!.ViewerActions!.PendingResponse);
         Assert.Equal(delivery.ExchangeId, pendingResponse.ExchangeId);
         Assert.Equal(["dodge", "fight_back"], pendingResponse.AvailableResponses);
         Assert.Null(observer.Snapshot.Combat);
-        Assert.Equal(3, delivery.HttpSnapshot.Revision);
+        Assert.Equal(5, delivery.HttpSnapshot.Revision);
         AssertViewerSafeParticipantStats(actor.Snapshot);
         AssertViewerSafeParticipantStats(defender.Snapshot);
     }
@@ -596,7 +1146,7 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     {
         var delivery = await RunNpcMeleeAttackAsync([1, 100], [2]);
 
-        Assert.Equal([3L, 4L, 5L], delivery.Nonparticipant.Select(item => item.Snapshot.Revision));
+        Assert.Equal([3L, 4L, 5L, 6L], delivery.Nonparticipant.Select(item => item.Snapshot.Revision));
         Assert.All(delivery.Nonparticipant, item => Assert.Null(item.Snapshot.Combat));
     }
 
@@ -604,8 +1154,9 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     public async Task PlayerCombatIntent_RealtimeJsonNeverContainsPolicyAllowanceRollsStatsRegistryScheduleHistorySourceOrProvenance()
     {
         var npcDelivery = await RunNpcMeleeAttackAsync([1, 100], [2]);
-        var humanDelivery = await RunHumanDefenderMeleeAttackAsync();
+        var humanDelivery = await RunNpcAttackAgainstHumanInvestigatorAsync();
         var snapshots = npcDelivery.Actor.Select(item => item.Snapshot)
+            .Concat(npcDelivery.Defender.Select(item => item.Snapshot))
             .Concat(npcDelivery.Nonparticipant.Select(item => item.Snapshot))
             .Concat(humanDelivery.Actor.Select(item => item.Snapshot))
             .Concat(humanDelivery.Defender.Select(item => item.Snapshot))
@@ -631,11 +1182,61 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     {
         var delivery = await RunNpcMeleeAttackAsync([1, 100], [2]);
 
-        Assert.Equal(3, delivery.Actor.Count);
-        Assert.Equal(3, delivery.Nonparticipant.Count);
-        Assert.Equal(3, delivery.Actor.Select(item => item.Snapshot.Revision).Distinct().Count());
-        Assert.Equal(3, delivery.Nonparticipant.Select(item => item.Snapshot.Revision).Distinct().Count());
-        Assert.Equal([3L, 4L, 5L], delivery.PublishedRevisions);
+        AssertDeliveryRevisions(delivery, [3L, 4L, 5L, 6L]);
+    }
+
+    private static void AssertMeleeThenNpcBegin(CombatDelivery delivery, bool damage)
+    {
+        var begin = delivery.Actor[0].Snapshot.Combat!;
+        Assert.NotNull(begin.Pending);
+        Assert.Null(begin.LastExchange);
+        var resolve = delivery.Actor[1].Snapshot.Combat!;
+        Assert.Null(resolve.Pending);
+        Assert.Equal(damage, resolve.LastExchange!.DispositionPending);
+        Assert.Null(resolve.LastDamage);
+        if (damage)
+        {
+            var applied = delivery.Actor[2].Snapshot.Combat!;
+            Assert.Null(applied.Pending);
+            Assert.False(applied.LastExchange!.DispositionPending);
+            Assert.NotNull(applied.LastDamage);
+        }
+
+        var npcBegin = delivery.Actor[^1].Snapshot.Combat!;
+        Assert.Equal("opponent:0", npcBegin.CurrentActorParticipantId);
+        Assert.Equal("defender", npcBegin.Pending!.Role);
+        Assert.Equal(delivery.ExchangeId, npcBegin.ViewerActions!.PendingResponse!.ExchangeId);
+        Assert.Equal(damage, npcBegin.LastDamage is not null);
+        Assert.All(delivery.Defender, item => Assert.Null(item.Snapshot.Combat));
+    }
+
+    private static void AssertDeliveryRevisions(CombatDelivery delivery, long[] revisions, bool defenderRequested = false)
+    {
+        Assert.Equal(delivery.RequestRevision + 1, revisions[0]);
+        Assert.Equal(revisions, delivery.PublishedRevisions);
+        foreach (var viewerSnapshots in new[] { delivery.Actor, delivery.Defender, delivery.Nonparticipant })
+        {
+            Assert.Equal(revisions, viewerSnapshots.Select(item => item.Snapshot.Revision));
+            foreach (var item in viewerSnapshots)
+            {
+                Assert.True(item.Committed);
+                var json = JsonSerializer.Serialize(item.Snapshot);
+                Assert.Equal(JsonSerializer.Serialize(item.ExpectedProjection), json);
+                AssertViewerSafeParticipantStats(item.Snapshot);
+                foreach (var field in new[]
+                {
+                    "NpcResponsePolicy", "ResponseAllowance", "AttackerCheck", "DefenderCheck",
+                    "RawRolls", "DamageDispositions", "DyingSchedule", "History", "SourceId", "Provenance"
+                })
+                {
+                    Assert.DoesNotContain(field, json, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+        }
+
+        Assert.All(delivery.Nonparticipant, item => Assert.Null(item.Snapshot.Combat));
+        var requesterSnapshots = defenderRequested ? delivery.Defender : delivery.Actor;
+        Assert.Equal(JsonSerializer.Serialize(requesterSnapshots[^1].Snapshot), JsonSerializer.Serialize(delivery.HttpSnapshot));
     }
 
     public Task InitializeAsync() => Task.CompletedTask;
@@ -675,20 +1276,33 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
         IReadOnlyList<int> genericRolls)
     {
         using var isolatedFactory = CreateDeterministicFactory(percentileRolls, genericRolls);
-        var setup = await CreatePlayerCombatSetupAsync(isolatedFactory, humanDefender: false);
-        return await ExecuteMeleeAttackAsync(isolatedFactory, setup, expectedPublishedCount: genericRolls.Count > 0 ? 3 : 2);
+        var setup = await CreatePlayerCombatSetupAsync(isolatedFactory, includeSecondInvestigator: false);
+        return await ExecuteMeleeAttackAsync(isolatedFactory, setup, expectedPublishedCount: genericRolls.Count > 0 ? 4 : 3);
     }
 
-    private async Task<CombatDelivery> RunHumanDefenderMeleeAttackAsync()
+    private async Task<CombatDelivery> RunNpcAttackAgainstHumanInvestigatorAsync()
     {
         using var isolatedFactory = CreateDeterministicFactory([], []);
-        var setup = await CreatePlayerCombatSetupAsync(isolatedFactory, humanDefender: true);
-        return await ExecuteMeleeAttackAsync(isolatedFactory, setup, expectedPublishedCount: 1);
+        var setup = await CreatePlayerCombatSetupAsync(isolatedFactory, includeSecondInvestigator: true);
+        return await BeginNpcAttackAgainstDefenderAsync(isolatedFactory, setup);
+    }
+
+    private async Task<CombatDelivery> BeginNpcAttackAgainstDefenderAsync(
+        WebApplicationFactory<Program> app,
+        PlayerCombatSetup setup)
+    {
+        var defenderPass = await ObserveCombatIntentAsync(app, setup, 2, "pass",
+            setup.Defender.PlayerSessionToken,
+            new { expectedGameRevision = 2, actorCharacterId = setup.DefenderCharacterId }, 1);
+        AssertDeliveryRevisions(defenderPass, [3L], defenderRequested: true);
+        return await ObserveCombatIntentAsync(app, setup, 3, "pass", setup.Room.PlayerSessionToken,
+            new { expectedGameRevision = 3, actorCharacterId = setup.ActorCharacterId }, 2);
     }
 
     private WebApplicationFactory<Program> CreateDeterministicFactory(
         IReadOnlyList<int> percentileRolls,
-        IReadOnlyList<int> genericRolls) => factory.WithWebHostBuilder(builder =>
+        IReadOnlyList<int> genericRolls,
+        Action<IServiceCollection>? configure = null) => factory.WithWebHostBuilder(builder =>
         builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IDiceRoller>();
@@ -697,11 +1311,25 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
             services.AddSingleton<CommitTrackingGameRealtimeNotifier>();
             services.AddSingleton<IGameRealtimeNotifier>(provider =>
                 provider.GetRequiredService<CommitTrackingGameRealtimeNotifier>());
+            configure?.Invoke(services);
         }));
+
+    private static void ObserveContinuation(IServiceCollection services)
+    {
+        services.RemoveAll<ICombatContinuationCoordinator>();
+        services.AddSingleton<ICombatContinuationCoordinator>(provider => new ObservedContinuation(
+            new CombatContinuationCoordinator(
+                provider.GetRequiredService<IInternalNpcCombatTurnExecutor>(),
+                provider.GetRequiredService<NpcCombatTurnDriver>())));
+    }
 
     private async Task<PlayerCombatSetup> CreatePlayerCombatSetupAsync(
         WebApplicationFactory<Program> app,
-        bool humanDefender)
+        bool includeSecondInvestigator,
+        int npcDex = 70,
+        int npcHp = 12,
+        bool actorStartsDying = false,
+        bool includeSecondOpponent = false)
     {
         var room = await CreateRoomAsync("Actor", 4, app);
         var defender = await JoinRoomAsync(room.InviteCode, "Defender", app);
@@ -713,8 +1341,8 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
             {
                 characters = new[]
                 {
-                    new { playerId = room.PlayerId, name = "Actor", checkValues = new Dictionary<string, int> { ["dex"] = 80, ["fighting_brawl"] = 80, ["dodge"] = 40, ["str"] = 60, ["siz"] = 50 }, health = new { currentHp = 12, maxHp = 12, con = 60 } },
-                    new { playerId = defender.PlayerId, name = "Defender", checkValues = new Dictionary<string, int> { ["dex"] = 70, ["fighting_brawl"] = 50, ["dodge"] = 60, ["str"] = 50, ["siz"] = 50 }, health = new { currentHp = 12, maxHp = 12, con = 60 } }
+                    new { playerId = room.PlayerId, name = "Actor", checkValues = new Dictionary<string, int> { ["dex"] = 80, ["fighting_brawl"] = 80, ["dodge"] = 40, ["str"] = 60, ["siz"] = 50 }, health = new { currentHp = actorStartsDying ? 6 : 12, maxHp = 12, con = 60 } },
+                    new { playerId = defender.PlayerId, name = "Defender", checkValues = new Dictionary<string, int> { ["dex"] = includeSecondInvestigator ? 90 : 70, ["fighting_brawl"] = 50, ["dodge"] = 60, ["str"] = 50, ["siz"] = 50 }, health = new { currentHp = 12, maxHp = 12, con = 60 } }
                 }
             },
             app);
@@ -722,48 +1350,51 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
         var initialized = Assert.IsType<GameSnapshot>(await initialize.Content.ReadFromJsonAsync<GameSnapshot>());
         var actorCharacterId = initialized.Characters.Single(character => character.OwnerPlayerId == room.PlayerId).CharacterId;
         var defenderCharacterId = initialized.Characters.Single(character => character.OwnerPlayerId == defender.PlayerId).CharacterId;
-        var coordinator = Assert.IsType<GameCoordinator>(app.Services.GetRequiredService<IGameCoordinator>());
-        var started = await InvokeInternalCombatAsync(
-            coordinator,
-            "StartCombatAsync",
+        var coordinator = app.Services.GetRequiredService<GameCoordinator>();
+        var opponent = Assert.Single((OpponentDefinition[])CreateOpponentDefinitions(coordinator));
+        if (actorStartsDying)
+        {
+            var damage = await coordinator.ApplyDamageAsync(new ApplyDamageCommand(
+                room.RoomId, actorCharacterId, "test-start-dying", 6, 1));
+            Assert.True(damage.IsSuccess, damage.Error?.ToString());
+        }
+        var started = await coordinator.StartCombatAsync(new StartCombatCommand(
             room.RoomId,
             room.PlayerId,
-            1L,
-            new[] { actorCharacterId },
-            CreateOpponentDefinitions(coordinator));
-        var startValue = GetProperty<object>(started, "Value")!;
-        var startedState = GetProperty<MultiplayerGameState>(startValue, "State")!;
+            actorStartsDying ? 2 : 1,
+            includeSecondInvestigator ? [actorCharacterId, defenderCharacterId] : [actorCharacterId],
+            includeSecondOpponent
+                ? [opponent with { Dex = npcDex, CurrentHp = npcHp, MaxHp = npcHp }, opponent with { Dex = npcDex - 5, CurrentHp = npcHp, MaxHp = npcHp }]
+                : [opponent with { Dex = npcDex, CurrentHp = npcHp, MaxHp = npcHp }]));
+        Assert.True(started.IsSuccess, started.Error?.ToString());
+        var targetId = "opponent:0";
+        var projection = GameProjection.Build(started.Value!.State,
+            includeSecondInvestigator ? defender.PlayerId : room.PlayerId);
+        Assert.Contains(targetId, projection.Combat!.ViewerActions!.EligibleTargetParticipantIds);
 
-        if (humanDefender)
-        {
-            var store = app.Services.GetRequiredService<IGameStateStore>();
-            var participants = startedState!.Combat!.Participants
-                .Select(participant => participant.ParticipantId.Value == "opponent:0"
-                    ? participant with
-                    {
-                        CharacterId = defenderCharacterId,
-                        OwnerPlayerId = defender.PlayerId,
-                        Kind = "investigator"
-                    }
-                    : participant)
-                .ToArray();
-            var replacement = new MultiplayerGameState(
-                startedState.RoomId,
-                startedState.Revision,
-                startedState.Status,
-                startedState.CreatedAt,
-                startedState.Characters,
-                startedState.LastCheck,
-                startedState.Combat with { Participants = participants });
-            Assert.True(store.TryReplace(startedState, replacement));
-        }
-
-        return new PlayerCombatSetup(room, defender, observer, actorCharacterId);
+        return new PlayerCombatSetup(room, defender, observer, actorCharacterId, defenderCharacterId, targetId);
     }
 
     private async Task<CombatDelivery> ExecuteMeleeAttackAsync(
         WebApplicationFactory<Program> app,
         PlayerCombatSetup setup,
+        int expectedPublishedCount) =>
+        await ObserveCombatIntentAsync(app, setup, 2, "melee-attack", setup.Room.PlayerSessionToken,
+            new
+            {
+                expectedGameRevision = 2,
+                actorCharacterId = setup.ActorCharacterId,
+                targetParticipantId = setup.TargetParticipantId
+            },
+            expectedPublishedCount);
+
+    private async Task<CombatDelivery> ObserveCombatIntentAsync(
+        WebApplicationFactory<Program> app,
+        PlayerCombatSetup setup,
+        long requestRevision,
+        string intent,
+        string token,
+        object request,
         int expectedPublishedCount)
     {
         var store = app.Services.GetRequiredService<IGameStateStore>();
@@ -779,20 +1410,12 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
         var defenderComplete = NewCompletion();
         var observerComplete = NewCompletion();
 
-        Register(actorConnection, actor, actorComplete);
-        Register(defenderConnection, defender, defenderComplete);
-        Register(observerConnection, nonparticipant, observerComplete);
+        Register(actorConnection, setup.Room.PlayerId, actor, actorComplete);
+        Register(defenderConnection, setup.Defender.PlayerId, defender, defenderComplete);
+        Register(observerConnection, setup.Observer.PlayerId, nonparticipant, observerComplete);
 
         using var response = await PostAuthorizedAsync(
-            $"/api/rooms/{setup.Room.RoomId}/game/combat/melee-attack",
-            setup.Room.PlayerSessionToken,
-            new
-            {
-                expectedGameRevision = 2,
-                actorCharacterId = setup.ActorCharacterId,
-                targetParticipantId = "opponent:0"
-            },
-            app);
+            $"/api/rooms/{setup.Room.RoomId}/game/combat/{intent}", token, request, app);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var httpSnapshot = Assert.IsType<GameSnapshot>(await response.Content.ReadFromJsonAsync<GameSnapshot>());
         await Task.WhenAll(
@@ -801,7 +1424,7 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
             observerComplete.Task.WaitAsync(EventTimeout));
 
         return new CombatDelivery(
-            2,
+            requestRevision,
             actor.ToArray(),
             defender.ToArray(),
             nonparticipant.ToArray(),
@@ -813,13 +1436,15 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
 
         void Register(
             HubConnection connection,
+            Guid viewer,
             ConcurrentQueue<ObservedSnapshot> snapshots,
             TaskCompletionSource completion)
         {
             connection.On<GameSnapshot>("GameSnapshot", snapshot =>
             {
-                var committed = publicationTracker.WasCommittedBeforePublish(snapshot.Revision);
-                snapshots.Enqueue(new ObservedSnapshot(snapshot, committed));
+                var committed = publicationTracker.GetCommittedState(snapshot.Revision);
+                snapshots.Enqueue(new ObservedSnapshot(
+                    snapshot, committed is not null, committed is null ? null : GameProjection.Build(committed, viewer)));
                 if (snapshots.Count >= expectedPublishedCount)
                 {
                     completion.TrySetResult();
@@ -1029,9 +1654,11 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
         RoomCreatedResponse Room,
         RoomJoinedResponse Defender,
         RoomJoinedResponse Observer,
-        Guid ActorCharacterId);
+        Guid ActorCharacterId,
+        Guid DefenderCharacterId,
+        string TargetParticipantId);
 
-    private sealed record ObservedSnapshot(GameSnapshot Snapshot, bool Committed);
+    private sealed record ObservedSnapshot(GameSnapshot Snapshot, bool Committed, GameSnapshot? ExpectedProjection);
 
     private sealed record CombatDelivery(
         long RequestRevision,
@@ -1042,24 +1669,112 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
         string? ExchangeId,
         IReadOnlyList<long> PublishedRevisions);
 
+    public class FinalProjectionFailureProxy : DispatchProxy
+    {
+        internal GameCoordinator Inner { get; set; } = null!;
+        internal int ProjectionCalls { get; private set; }
+        internal int FailOnProjectionCall { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod!.Name == nameof(IGameCoordinator.GetProjectionAsync)
+                && ++ProjectionCalls == FailOnProjectionCall)
+            {
+                return Task.FromResult(GameResult<GameSnapshot>.Failure(GameErrorCode.GameNotFound));
+            }
+
+            return targetMethod.Invoke(Inner, args);
+        }
+    }
+
+    public class DamageFailureProxy : DispatchProxy
+    {
+        internal GameCoordinator Inner { get; set; } = null!;
+        internal bool FailBeforeDamage { get; set; }
+        internal int DamageCalls { get; private set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod!.Name == nameof(IInternalCombatResolutionCoordinator.ResolveCombatDamageAsync))
+            {
+                DamageCalls++;
+                if (FailBeforeDamage)
+                    return Task.FromResult(GameResult<ResolveCombatDamageResult>.Failure(GameErrorCode.StateConflict));
+            }
+            return targetMethod.Invoke(Inner, args);
+        }
+    }
+
+    private sealed class FailingCombatStateStore : IGameStateStore
+    {
+        private readonly InMemoryGameStateStore inner = new();
+        internal bool RejectNpcBegin { get; init; }
+        internal bool RejectDamageConsumption { get; init; }
+        internal int NpcBeginAttempts { get; private set; }
+        internal int DamageConsumptionAttempts { get; private set; }
+        public bool TryAdd(MultiplayerGameState state) => inner.TryAdd(state);
+        public bool TryGet(Guid roomId, out MultiplayerGameState? state) => inner.TryGet(roomId, out state);
+        public bool TryRemove(Guid roomId, out MultiplayerGameState? state) => inner.TryRemove(roomId, out state);
+        public bool Exists(Guid roomId) => inner.Exists(roomId);
+
+        public bool TryReplace(MultiplayerGameState expectedState, MultiplayerGameState replacementState)
+        {
+            if (expectedState.Combat is { PendingExchange: null }
+                && replacementState.Combat?.PendingExchange is { } pending
+                && pending.AttackerParticipantId.Value == "opponent:0")
+            {
+                NpcBeginAttempts++;
+                if (RejectNpcBegin) return false;
+            }
+            if (expectedState.Combat?.DamageDispositions.Any(pair =>
+                    pair.Value.Status == DamageDispositionStatus.Pending
+                    && replacementState.Combat!.DamageDispositions[pair.Key].Status == DamageDispositionStatus.Consumed) is true)
+            {
+                DamageConsumptionAttempts++;
+                if (RejectDamageConsumption) return false;
+            }
+            return inner.TryReplace(expectedState, replacementState);
+        }
+    }
+
+    private sealed class ObservedContinuation(ICombatContinuationCoordinator inner) : ICombatContinuationCoordinator
+    {
+        internal bool FailAfterOutcome { get; set; }
+        internal List<MultiplayerGameState> Entries { get; } = [];
+        internal List<CombatContinuationOutcome> Outcomes { get; } = [];
+
+        public async Task<CombatContinuationOutcome> ContinueAsync(MultiplayerGameState entryState)
+        {
+            Entries.Add(entryState);
+            var outcome = await inner.ContinueAsync(entryState);
+            Outcomes.Add(outcome);
+            if (FailAfterOutcome)
+                throw new NpcCombatContinuationInvariantException("Injected application failure after committed NPC Begin.");
+            return outcome;
+        }
+    }
+
     private sealed class CommitTrackingGameRealtimeNotifier(
         IHubContext<RoomHub, IRoomClient> hubContext,
         IGameStateStore states,
         IPlayerConnectionRegistry connections) : IGameRealtimeNotifier
     {
         private readonly SignalRGameRealtimeNotifier inner = new(hubContext, states, connections);
-        private readonly ConcurrentDictionary<long, byte> committedBeforePublish = new();
+        private readonly ConcurrentDictionary<long, MultiplayerGameState> committedBeforePublish = new();
         private readonly ConcurrentQueue<long> publishedRevisions = new();
+        internal long? FailAfterPublishedRevision { get; set; }
 
         public async Task PublishGameSnapshotAsync(Guid roomId)
         {
             if (states.TryGet(roomId, out var state) && state is not null)
             {
-                committedBeforePublish.TryAdd(state.Revision, 0);
+                committedBeforePublish.TryAdd(state.Revision, state);
                 publishedRevisions.Enqueue(state.Revision);
             }
 
             await inner.PublishGameSnapshotAsync(roomId);
+            if (FailAfterPublishedRevision is long failureRevision && state?.Revision == failureRevision)
+                throw new InvalidOperationException("Injected delivery failure after committed NPC Begin.");
         }
 
         public Task PublishCheckResolvedAsync(Guid roomId, CheckResolvedEvent message) =>
@@ -1068,7 +1783,7 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
         public Task SendGameSnapshotAsync(string connectionId, Guid roomId, Guid playerId) =>
             inner.SendGameSnapshotAsync(connectionId, roomId, playerId);
 
-        public bool WasCommittedBeforePublish(long revision) => committedBeforePublish.ContainsKey(revision);
+        public MultiplayerGameState? GetCommittedState(long revision) => committedBeforePublish.GetValueOrDefault(revision);
 
         public IReadOnlyList<long> GetPublishedRevisions() => publishedRevisions.ToArray();
     }
@@ -1079,15 +1794,19 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     {
         private readonly Queue<int> percentileRolls = new(percentileRolls);
         private readonly Queue<int> genericRolls = new(genericRolls);
+        internal int PercentileCalls { get; private set; }
+        internal int GenericCalls { get; private set; }
 
         public PercentileDiceRoll RollPercentile(int bonusDice, int penaltyDice)
         {
+            PercentileCalls++;
             Assert.True(percentileRolls.TryDequeue(out var roll), "No deterministic percentile roll remains.");
             return new PercentileDiceRoll(roll, [roll]);
         }
 
         public GenericDiceRoll RollDice(DiceRollRequest request)
         {
+            GenericCalls++;
             var rolls = new int[request.Count];
             for (var index = 0; index < rolls.Length; index++)
             {

@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Trpg.Multiplayer.Api.Gameplay;
+using Trpg.Multiplayer.Api.Realtime;
 using Xunit;
 
 namespace Trpg.Multiplayer.Api.Tests.Gameplay;
@@ -248,7 +249,6 @@ public sealed class GameApiTests(WebApplicationFactory<Program> factory)
         var roomId = Guid.NewGuid();
         var forbiddenPaths = new[]
         {
-            "combat/start",
             "combat/end",
             "combat/damage",
             "combat/resolve-damage",
@@ -678,6 +678,36 @@ public sealed class GameApiTests(WebApplicationFactory<Program> factory)
     }
 
     [Fact]
+    public async Task GameApi_NpcCombatContinuationInvariantReturnsOnlySafeConsistencyError()
+    {
+        const string sensitiveExceptionText = "secret npc continuation detail";
+        var (isolatedFactory, proxy) = CreateCombatIntentFactory();
+        await using var factoryLease = isolatedFactory;
+        var client = isolatedFactory.CreateClient();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        proxy.ExceptionFactory = _ => CreateGameplayException(
+            "NpcCombatContinuationInvariantException",
+            sensitiveExceptionText);
+
+        using var response = await SendAuthorizedAsync(
+            client,
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/pass",
+            created.PlayerSessionToken,
+            new { expectedGameRevision = 22, actorCharacterId = Guid.NewGuid() });
+
+        await AssertExactCombatErrorAsync(
+            response,
+            HttpStatusCode.InternalServerError,
+            "combat_consistency_failure");
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(sensitiveExceptionText, body, StringComparison.Ordinal);
+        Assert.Single(proxy.Invocations);
+    }
+
+    [Fact]
     public async Task CombatIntentRoutes_SuccessReturnsLatestViewerSpecificGameSnapshot()
     {
         var (isolatedFactory, proxy) = CreateCombatIntentFactory();
@@ -704,6 +734,54 @@ public sealed class GameApiTests(WebApplicationFactory<Program> factory)
         Assert.Equal(latestCharacter.Health, returnedCharacter.Health);
         Assert.Equal(created.PlayerId, returnedCharacter.OwnerPlayerId);
         Assert.Single(proxy.Invocations);
+    }
+
+    [Theory]
+    [InlineData("melee-attack", "MeleeAttackAsync")]
+    [InlineData("respond", "RespondAsync")]
+    [InlineData("pass", "PassAsync")]
+    public async Task NpcCombatContinuation_InvariantHasExactMinimalBodyOnEveryIntent(string route, string method)
+    {
+        var (app, proxy) = CreateCombatIntentFactory();
+        await using var lease = app;
+        var client = app.CreateClient();
+        var room = await ReadCreatedAsync(await client.PostAsJsonAsync("/api/rooms", new { nickname = "Host", maxPlayers = 2 }));
+        proxy.ExceptionFactory = _ => new NpcCombatContinuationInvariantException("private canonical detail; do not retry");
+        object request = route == "respond"
+            ? new { expectedGameRevision = 2, exchangeId = "exchange-1", response = "dodge" }
+            : new { expectedGameRevision = 2, actorCharacterId = Guid.NewGuid(), targetParticipantId = "opponent:0" };
+
+        using var response = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{room.RoomId}/game/combat/{route}", room.PlayerSessionToken, request);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Equal("{\"code\":\"combat_consistency_failure\"}", await response.Content.ReadAsStringAsync());
+        Assert.Null(response.Headers.RetryAfter);
+        Assert.Equal(method, Assert.Single(proxy.Invocations).MethodName);
+    }
+
+    [Fact]
+    public async Task NpcCombatContinuation_UnrelatedExceptionEscapesTheIntentBoundaryWithoutGenericCatch()
+    {
+        // Invoke the actual boundary so hosting middleware cannot disguise a generic catch.
+        var method = typeof(GameApi).GetMethod("RunCombatIntentAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var failure = new InvalidOperationException("unrelated application failure");
+        var calls = 0;
+        Func<Task<PlayerCombatIntentResult>> intent = () =>
+        {
+            calls++;
+            return Task.FromException<PlayerCombatIntentResult>(failure);
+        };
+        var invocation = (Task<IResult>)method.Invoke(null,
+        [
+            Guid.NewGuid(),
+            factory.Services.GetRequiredService<Trpg.Multiplayer.Api.Rooms.RoomMutationDeliveryGate>(),
+            factory.Services.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>(),
+            intent
+        ])!;
+
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => invocation));
+        Assert.Equal(1, calls);
     }
 
     [Fact]
@@ -858,6 +936,64 @@ public sealed class GameApiTests(WebApplicationFactory<Program> factory)
     private sealed record CreatedResponse(Guid RoomId, string InviteCode, Guid PlayerId, string PlayerSessionToken);
 
     private sealed record JoinedResponse(Guid PlayerId, string PlayerSessionToken);
+
+    private sealed class FailOnceGameRealtimeNotifier : IGameRealtimeNotifier
+    {
+        public IGameStateStore States { get; set; } = null!;
+
+        public long FailRevision { get; set; }
+
+        public int Failures { get; private set; }
+
+        public Task PublishGameSnapshotAsync(Guid roomId)
+        {
+            if (States.TryGet(roomId, out var state) && state?.Revision == FailRevision && Failures == 0)
+            {
+                Failures++;
+                throw new InvalidOperationException("Injected publication failure after commit.");
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task PublishCheckResolvedAsync(Guid roomId, CheckResolvedEvent message) => Task.CompletedTask;
+
+        public Task SendGameSnapshotAsync(string connectionId, Guid roomId, Guid playerId) => Task.CompletedTask;
+    }
+
+    private sealed class FailOnceNpcBeginExecutor : IInternalNpcCombatTurnExecutor
+    {
+        public IInternalNpcCombatTurnExecutor Inner { get; set; } = null!;
+
+        public int BeginAttempts { get; private set; }
+
+        public Task<GameResult<BeginOpposedExchangeResult>> BeginNpcOpposedExchangeAsync(
+            BeginNpcOpposedExchangeCommand command)
+        {
+            BeginAttempts++;
+            if (BeginAttempts == 1)
+            {
+                throw new InvalidOperationException("Injected pre-commit NPC Begin failure.");
+            }
+
+            return Inner.BeginNpcOpposedExchangeAsync(command);
+        }
+
+        public Task<GameResult<PassCombatTurnResult>> PassNpcCombatTurnAsync(PassNpcCombatTurnCommand command) =>
+            Inner.PassNpcCombatTurnAsync(command);
+    }
+
+    private sealed class UnknownLengthJsonContent(string value) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            stream.WriteAsync(Encoding.UTF8.GetBytes(value)).AsTask();
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
 
     public sealed record CombatIntentInvocation(string MethodName, object Intent);
 

@@ -179,6 +179,8 @@ Phase 1 Memory Only。
 
 ## Current Task
 
+Phase 2I A+B recovery (2026-11-24): candidate gates passed—server 526/526 and format, client 39/39/build, conformance 19/10/21/19/48, offline 37/37 plus alias, JS 69/69, approved exporter/formal HTML hashes, UTF-8 and scope. The earlier NuGet path1 failure did not reproduce; normal restore passed. The committed baseline spec has no OppositionCharacterIds property, and the candidate side-assignment seam was removed. Exactly three public combat routes remain; Combat Start is excluded. Simultaneous last-investigator/last-NPC defeat ends as investigators_defeated after exact damage consumption. The 44-file source manifest matches before/after; final diff, scope, and strict UTF-8 audits pass. No push or merge was performed; parent review is next. See reports/phase-2i-ab-delivery-recovery.md.
+
 历史记录：Phase 2B 已完成 MultiplayerGameState realtime synchronization、Attach/reconnect recovery、viewer-safe GameSnapshot、CheckResolved semantic delivery，以及最小 Vue Check gameplay client。Phase 2A 的 deterministic Check/Dice contract 继续作为服务端权威规则来源。
 
 本轮 Phase 2C audit 已完成并停止：下一条 deterministic gameplay slice 选择为 `HP / Damage State`；runner-up 为 `SAN Loss Resolution + SAN Loss Window`，因 scenario lifecycle 与 projection pressure 暂缓。下一步必须使用独立 implementation prompt。SAN、Stabilization、Healing、Combat、Firearms、Scenario/GameState migration、AI gameplay、Multiplayer AI Protocol、持久化 credential、DB、Redis、matchmaking 与 Azure SignalR 仍明确留待后续任务。
@@ -199,7 +201,7 @@ Task 8 delivery evidence confirms committed revision-ordered SignalR snapshots, 
 
 `827cd33c93c07cb39bd5df31dde867db5e26451b` post-fix aggregate gates：server `409/409`（0 failed/skipped，build 0 warnings/errors）、client `39/39` + build、focused server `30/30`、expanded protocol `63/63`、focused client `31/31`、format PASS、conformance `19/10/21/19/48`、Combat Damage double-export SHA `0036133BF2BF1F37CBEF7DC7707832C258DE869870B46C17ADCA748FE905CEE7`、Single Player authoritative `37/37` + legacy alias、JS syntax `69/69`、39 个 Phase 2H 文件 strict UTF-8 PASS、formal double-build SHA `0A635D94CDD7284B35433092C834D92BCAD44961C14E30DBD565AB48B7E14D4D` 且 inventory/diff 不变。协议修复未改 client dependency/lock file，因此本轮未重复 `npm ci`，沿用此前 Task 10 immutable clean install 证据；real API credentialed scripts 未运行且本阶段不要求。
 
-下一步必须从新的明确授权开始。仍 deferred：public Start/End/Damage/ResolveDamage、NPC attacker/pass、PvP、IntentId registry、Firearms/Impaling、weapon switching、movement/range、timeout/forfeit、AI gameplay、Scenario、persistence、DB、Redis、matchmaking 与 Azure SignalR。
+下一步必须从新的明确授权开始。仍 deferred：public Start/End/Damage/ResolveDamage/NPC routes、runtime NPC Pass、PvP、IntentId registry、Firearms/Impaling、weapon switching、movement/range、timeout/forfeit、AI gameplay、Scenario、persistence、DB、Redis、matchmaking 与 Azure SignalR。
 
 未来 Team Status Visibility 只保留 policy 定义：`AlwaysVisible`（产品规则明确对所有玩家可见）、`Contextual`（按场景/交互/权限可见）、`Last Known Status`（玩家曾合法获知的最后状态，不等同于 live canonical truth）、`PlayerKnowledgeState`（按玩家记录已获知状态、范围与新鲜度）。Location、Communication、knowledge propagation 与 runtime `PlayerKnowledgeState` 尚未实现。
 

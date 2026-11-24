@@ -56,6 +56,10 @@ internal sealed record PlayerCombatIntentResult(
         long? currentGameRevision = null) => new(null, new PlayerCombatIntentError(code, currentGameRevision));
 }
 
+internal sealed record PlayerCombatTransitionOutcome(
+    MultiplayerGameState LastCommittedState,
+    PlayerCombatIntentResult? Failure);
+
 internal interface IPlayerCombatIntentCoordinator
 {
     Task<PlayerCombatIntentResult> MeleeAttackAsync(PlayerMeleeAttackIntent intent);
@@ -67,7 +71,8 @@ internal interface IPlayerCombatIntentCoordinator
 
 internal sealed class PlayerCombatIntentCoordinator(
     IGameCoordinator games,
-    IInternalCombatResolutionCoordinator combat) : IPlayerCombatIntentCoordinator
+    IInternalCombatResolutionCoordinator combat,
+    ICombatContinuationCoordinator continuation) : IPlayerCombatIntentCoordinator
 {
     private readonly IGameCoordinator games = games;
     private readonly IInternalCombatResolutionCoordinator combat = combat;
@@ -144,7 +149,8 @@ internal sealed class PlayerCombatIntentCoordinator(
             return MapTransitionFailure(begin.Error!.Code, snapshot.Revision);
         }
 
-        var beginState = begin.Value!.State;
+        var beginTransition = RetainCommittedState(begin.Value!.State);
+        var beginState = beginTransition.LastCommittedState;
         var beginCombat = beginState.Combat
             ?? throw new PlayerCombatIntentInvariantException("Committed Begin result omitted its combat session.");
         var pending = beginCombat.PendingExchange
@@ -174,17 +180,28 @@ internal sealed class PlayerCombatIntentCoordinator(
                 return MapTransitionFailure(resolved.Error!.Code, beginState.Revision);
             }
 
-            var damageFailure = await ResolveExactPendingDamageAsync(
+            var resolvedTransition = RetainCommittedState(resolved.Value!.State);
+            var damageTransition = await ResolveExactPendingDamageAsync(
                 intent.RoomId,
                 pending.ExchangeId,
-                resolved.Value!.State);
-            if (damageFailure is not null)
+                resolvedTransition.LastCommittedState);
+            if (damageTransition.Failure is not null)
             {
-                return damageFailure;
+                return damageTransition.Failure;
             }
+
+            var continuationOutcome = await continuation.ContinueAsync(damageTransition.LastCommittedState);
+            return await GetFinalProjectionAsync(
+                intent.RoomId,
+                intent.PlayerId,
+                RetainCommittedState(continuationOutcome.State));
         }
 
-        return await GetFinalProjectionAsync(intent.RoomId, intent.PlayerId);
+        var humanDefenderContinuation = await continuation.ContinueAsync(beginTransition.LastCommittedState);
+        return await GetFinalProjectionAsync(
+            intent.RoomId,
+            intent.PlayerId,
+            RetainCommittedState(humanDefenderContinuation.State));
     }
 
     public async Task<PlayerCombatIntentResult> RespondAsync(PlayerRespondIntent intent)
@@ -257,16 +274,21 @@ internal sealed class PlayerCombatIntentCoordinator(
             return MapTransitionFailure(resolved.Error!.Code, snapshot.Revision);
         }
 
-        var damageFailure = await ResolveExactPendingDamageAsync(
+        var resolvedTransition = RetainCommittedState(resolved.Value!.State);
+        var damageTransition = await ResolveExactPendingDamageAsync(
             intent.RoomId,
             pending.ExchangeId,
-            resolved.Value!.State);
-        if (damageFailure is not null)
+            resolvedTransition.LastCommittedState);
+        if (damageTransition.Failure is not null)
         {
-            return damageFailure;
+            return damageTransition.Failure;
         }
 
-        return await GetFinalProjectionAsync(intent.RoomId, intent.PlayerId);
+        var continuationOutcome = await continuation.ContinueAsync(damageTransition.LastCommittedState);
+        return await GetFinalProjectionAsync(
+            intent.RoomId,
+            intent.PlayerId,
+            RetainCommittedState(continuationOutcome.State));
     }
 
     public async Task<PlayerCombatIntentResult> PassAsync(PlayerPassIntent intent)
@@ -332,10 +354,15 @@ internal sealed class PlayerCombatIntentCoordinator(
             return MapTransitionFailure(passed.Error!.Code, snapshot.Revision);
         }
 
-        return await GetFinalProjectionAsync(intent.RoomId, intent.PlayerId);
+        var passTransition = RetainCommittedState(passed.Value!.State);
+        var continuationOutcome = await continuation.ContinueAsync(passTransition.LastCommittedState);
+        return await GetFinalProjectionAsync(
+            intent.RoomId,
+            intent.PlayerId,
+            RetainCommittedState(continuationOutcome.State));
     }
 
-    private async Task<PlayerCombatIntentResult?> ResolveExactPendingDamageAsync(
+    private async Task<PlayerCombatTransitionOutcome> ResolveExactPendingDamageAsync(
         Guid roomId,
         string exchangeId,
         MultiplayerGameState resolvedState)
@@ -345,7 +372,7 @@ internal sealed class PlayerCombatIntentCoordinator(
         if (!resolvedCombat.DamageDispositions.TryGetValue(exchangeId, out var disposition)
             || disposition.Status != DamageDispositionStatus.Pending)
         {
-            return null;
+            return RetainCommittedState(resolvedState);
         }
 
         var damage = await combat.ResolveCombatDamageAsync(new ResolveCombatDamageCommand(
@@ -353,11 +380,19 @@ internal sealed class PlayerCombatIntentCoordinator(
             resolvedState.Revision,
             exchangeId));
         return damage.IsSuccess
-            ? null
-            : MapTransitionFailure(damage.Error!.Code, resolvedState.Revision);
+            ? RetainCommittedState(damage.Value!.State)
+            : new PlayerCombatTransitionOutcome(
+                resolvedState,
+                MapTransitionFailure(damage.Error!.Code, resolvedState.Revision));
     }
 
-    private async Task<PlayerCombatIntentResult> GetFinalProjectionAsync(Guid roomId, Guid playerId)
+    private static PlayerCombatTransitionOutcome RetainCommittedState(MultiplayerGameState state) =>
+        new(state, null);
+
+    private async Task<PlayerCombatIntentResult> GetFinalProjectionAsync(
+        Guid roomId,
+        Guid playerId,
+        PlayerCombatTransitionOutcome latest)
     {
         var projection = await games.GetProjectionAsync(roomId, playerId);
         return projection.IsSuccess

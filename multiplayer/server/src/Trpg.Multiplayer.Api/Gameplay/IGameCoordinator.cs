@@ -43,3 +43,8 @@ internal interface IInternalNpcCombatTurnExecutor
 
     Task<GameResult<PassCombatTurnResult>> PassNpcCombatTurnAsync(PassNpcCombatTurnCommand command);
 }
+
+internal interface ICombatContinuationCoordinator
+{
+    Task<CombatContinuationOutcome> ContinueAsync(MultiplayerGameState entryState);
+}

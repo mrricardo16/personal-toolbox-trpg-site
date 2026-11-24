@@ -102,6 +102,19 @@ internal sealed class PlayerCombatIntentInvariantException(string message) : Exc
 
 internal sealed class NpcCombatContinuationInvariantException(string message) : Exception(message);
 
+internal enum CombatContinuationStatus
+{
+    NoChange,
+    WaitingForPlayerResponse,
+    CombatEnded,
+    Advanced
+}
+
+internal sealed record CombatContinuationOutcome(
+    MultiplayerGameState State,
+    CombatContinuationStatus Status,
+    int AutomaticActions);
+
 internal enum NpcCombatActionKind
 {
     BeginOpposedExchange,

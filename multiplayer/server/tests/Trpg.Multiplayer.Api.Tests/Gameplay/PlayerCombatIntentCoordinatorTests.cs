@@ -31,6 +31,35 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         Assert.Equal(rig.PlayerId, GetProperty<Guid>(passCommand, "RequestingPlayerId"));
         Assert.Equal(rig.ExpectedRevision, GetProperty<long>(passCommand, "ExpectedGameRevision"));
         Assert.Equal(rig.ExpectedRevision + 1, GetProperty<GameSnapshot>(result, "Snapshot")!.Revision);
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.PassState, rig.Continuation.LastEntryState);
+    }
+
+    [Fact]
+    public async Task Pass_LatestCommittedStateContinuesNpcTurn()
+    {
+        var rig = MeleeAttackRig.Create(finalRevision: 13);
+
+        var result = await InvokePassAsync(rig.Coordinator, CreatePassIntent(rig));
+
+        Assert.True(GetProperty<bool>(result, "IsSuccess"));
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.PassState, rig.Continuation.LastEntryState);
+        Assert.Single(rig.Combat.PassCommands);
+    }
+
+    [Fact]
+    public async Task Pass_NpcBeginPreMutationFailurePreservesCommittedPlayerPassWithoutRetry()
+    {
+        var rig = MeleeAttackRig.Create(finalRevision: 13);
+        rig.Continuation.ExceptionToThrow = new NpcCombatContinuationInvariantException("test continuation failure");
+
+        await Assert.ThrowsAsync<NpcCombatContinuationInvariantException>(
+            () => InvokePassAsync(rig.Coordinator, CreatePassIntent(rig)));
+
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Single(rig.Combat.PassCommands);
+        Assert.Same(rig.Combat.PassState, rig.Combat.CurrentState);
     }
 
     [Fact]
@@ -127,6 +156,20 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         Assert.Equal(14, GetProperty<long>(damage, "ExpectedGameRevision"));
         Assert.Equal(GetProperty<string>(resolve, "ExchangeId"), GetProperty<string>(damage, "ExchangeId"));
         Assert.Equal(15, GetProperty<GameSnapshot>(result, "Snapshot")!.Revision);
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.ResolvedState, rig.Continuation.LastEntryState);
+    }
+
+    [Fact]
+    public async Task MeleeAttack_NpcNoDamage_ContinuesExactResolvedStateOnce()
+    {
+        var rig = MeleeAttackRig.Create(hasPendingDamage: false);
+
+        var result = await InvokeMeleeAttackAsync(rig.Coordinator, rig.Intent);
+
+        Assert.True(GetProperty<bool>(result, "IsSuccess"));
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.ResolvedState, rig.Continuation.LastEntryState);
     }
 
     [Fact]
@@ -140,6 +183,9 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         Assert.Empty(rig.Combat.ResolveCommands);
         Assert.Empty(rig.Combat.DamageCommands);
         Assert.Equal(14, GetProperty<GameSnapshot>(result, "Snapshot")!.Revision);
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.BeginState, rig.Continuation.LastEntryState);
+        Assert.Equal(0, rig.Combat.DiceRolls);
     }
 
     [Fact]
@@ -228,6 +274,38 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         Assert.Equal(rig.ExchangeId, GetProperty<string>(damage, "ExchangeId"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LatestState_ResolveHelperRetainsExactResolvedOrDamageState(bool hasPendingDamage)
+    {
+        var rig = MeleeAttackRig.Create(hasPendingDamage: hasPendingDamage);
+        var outcome = await InvokeResolveExactPendingDamageAsync(
+            rig.Coordinator,
+            rig.RoomId,
+            rig.ExchangeId,
+            rig.Combat.ResolvedState);
+
+        Assert.Same(rig.Combat.ResolvedState, GetProperty<MultiplayerGameState>(outcome, "LastCommittedState"));
+        Assert.Null(GetProperty<object>(outcome, "Failure"));
+    }
+
+    [Fact]
+    public async Task LatestState_ResolveDamageFailureRetainsResolvedStateAndMappedFailure()
+    {
+        var rig = MeleeAttackRig.Create(hasPendingDamage: true);
+        rig.Combat.FailureMethod = "ResolveCombatDamageAsync";
+        var outcome = await InvokeResolveExactPendingDamageAsync(
+            rig.Coordinator,
+            rig.RoomId,
+            rig.ExchangeId,
+            rig.Combat.ResolvedState);
+
+        Assert.Same(rig.Combat.ResolvedState, GetProperty<MultiplayerGameState>(outcome, "LastCommittedState"));
+        var failure = GetProperty<object>(outcome, "Failure")!;
+        Assert.Equal("StaleGameRevision", GetProperty<object>(GetProperty<object>(failure, "Error")!, "Code")!.ToString());
+    }
+
     [Fact]
     public async Task MeleeAttack_NoHitDoesNotInvokeDamage()
     {
@@ -247,6 +325,62 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
 
         Assert.Same(rig.FinalProjection, GetProperty<GameSnapshot>(result, "Snapshot"));
         Assert.Equal(2, rig.Games.ProjectionCalls);
+    }
+
+    [Fact]
+    public async Task MeleeAttack_BeginFailureLeavesInitialStateAndDoesNotContinue()
+    {
+        var rig = MeleeAttackRig.Create();
+        rig.Combat.FailureMethod = "BeginOpposedExchangeAsync";
+
+        var result = await InvokeMeleeAttackAsync(rig.Coordinator, rig.Intent);
+
+        Assert.NotNull(GetProperty<object>(result, "Error"));
+        Assert.Same(rig.InitialCanonicalState, rig.Combat.CurrentState);
+        Assert.Single(rig.Combat.BeginCommands);
+        Assert.Empty(rig.Combat.ResolveCommands);
+        Assert.Empty(rig.Combat.DamageCommands);
+        Assert.Equal(0, rig.Combat.GeneratedExchangeIds);
+        Assert.Equal(0, rig.Combat.DiceRolls);
+        Assert.Equal(0, rig.Combat.Publications);
+        Assert.Equal(0, rig.Continuation.Calls);
+        Assert.Equal(1, rig.Games.ProjectionCalls);
+    }
+
+    [Fact]
+    public async Task MeleeAttack_ResolveFailureLeavesBeginStateAndDoesNotContinue()
+    {
+        var rig = MeleeAttackRig.Create();
+        rig.Combat.FailureMethod = "ResolvePendingExchangeAsync";
+
+        var result = await InvokeMeleeAttackAsync(rig.Coordinator, rig.Intent);
+
+        Assert.NotNull(GetProperty<object>(result, "Error"));
+        Assert.Same(rig.Combat.BeginState, rig.Combat.CurrentState);
+        Assert.Single(rig.Combat.BeginCommands);
+        Assert.Single(rig.Combat.ResolveCommands);
+        Assert.Empty(rig.Combat.DamageCommands);
+        Assert.Equal(1, rig.Combat.GeneratedExchangeIds);
+        Assert.Equal(0, rig.Combat.DiceRolls);
+        Assert.Equal(1, rig.Combat.Publications);
+        Assert.Equal(0, rig.Continuation.Calls);
+        Assert.Equal(1, rig.Games.ProjectionCalls);
+    }
+
+    [Fact]
+    public async Task MeleeAttack_DamageFailureDoesNotContinueAfterResolvedCommit()
+    {
+        var rig = MeleeAttackRig.Create(hasPendingDamage: true);
+        rig.Combat.FailureMethod = "ResolveCombatDamageAsync";
+
+        var result = await InvokeMeleeAttackAsync(rig.Coordinator, rig.Intent);
+
+        Assert.False(GetProperty<bool>(result, "IsSuccess"));
+        Assert.Single(rig.Combat.BeginCommands);
+        Assert.Single(rig.Combat.ResolveCommands);
+        Assert.Single(rig.Combat.DamageCommands);
+        Assert.Equal(0, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.ResolvedState, rig.Combat.CurrentState);
     }
 
     [Fact]
@@ -408,6 +542,8 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         var damageCommand = Assert.Single(rig.Combat.DamageCommands);
         Assert.Equal(14, GetProperty<long>(damageCommand, "ExpectedGameRevision"));
         Assert.Equal(rig.ExchangeId, GetProperty<string>(damageCommand, "ExchangeId"));
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.ResolvedState, rig.Continuation.LastEntryState);
     }
 
     [Fact]
@@ -419,6 +555,20 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         Assert.True(GetProperty<bool>(result, "IsSuccess"));
         Assert.Single(rig.Combat.ResolveCommands);
         Assert.Empty(rig.Combat.DamageCommands);
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.ResolvedState, rig.Continuation.LastEntryState);
+    }
+
+    [Fact]
+    public async Task Respond_NoDamage_ContinuesExactResolvedStateOnce()
+    {
+        var rig = RespondRig.Create(hasPendingDamage: false);
+
+        var result = await InvokeRespondAsync(rig.Coordinator, rig.Intent);
+
+        Assert.True(GetProperty<bool>(result, "IsSuccess"));
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.ResolvedState, rig.Continuation.LastEntryState);
     }
 
     [Fact]
@@ -473,6 +623,8 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         var damageCommand = Assert.Single(rig.Combat.DamageCommands);
         Assert.Equal(41, GetProperty<long>(damageCommand, "ExpectedGameRevision"));
         Assert.Equal(rig.ExchangeId, GetProperty<string>(damageCommand, "ExchangeId"));
+        Assert.Equal(1, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.ResolvedState, rig.Continuation.LastEntryState);
     }
 
     [Fact]
@@ -483,6 +635,41 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
 
         Assert.Same(rig.FinalProjection, GetProperty<GameSnapshot>(result, "Snapshot"));
         Assert.Equal(2, rig.Games.ProjectionCalls);
+    }
+
+    [Fact]
+    public async Task Respond_ResolveFailureLeavesPendingExchangeAndDoesNotContinue()
+    {
+        var rig = RespondRig.Create(hasPendingDamage: true);
+        rig.Combat.FailureMethod = "ResolvePendingExchangeAsync";
+        var pendingState = rig.Combat.CurrentState;
+
+        var result = await InvokeRespondAsync(rig.Coordinator, rig.Intent);
+
+        Assert.NotNull(GetProperty<object>(result, "Error"));
+        Assert.Same(pendingState, rig.Combat.CurrentState);
+        Assert.Empty(rig.Combat.BeginCommands);
+        Assert.Single(rig.Combat.ResolveCommands);
+        Assert.Empty(rig.Combat.DamageCommands);
+        Assert.Equal(0, rig.Combat.DiceRolls);
+        Assert.Equal(0, rig.Combat.Publications);
+        Assert.Equal(0, rig.Continuation.Calls);
+        Assert.Equal(1, rig.Games.ProjectionCalls);
+    }
+
+    [Fact]
+    public async Task Respond_DamageFailureDoesNotContinueAfterResolvedCommit()
+    {
+        var rig = RespondRig.Create(hasPendingDamage: true);
+        rig.Combat.FailureMethod = "ResolveCombatDamageAsync";
+
+        var result = await InvokeRespondAsync(rig.Coordinator, rig.Intent);
+
+        Assert.False(GetProperty<bool>(result, "IsSuccess"));
+        Assert.Single(rig.Combat.ResolveCommands);
+        Assert.Single(rig.Combat.DamageCommands);
+        Assert.Equal(0, rig.Continuation.Calls);
+        Assert.Same(rig.Combat.ResolvedState, rig.Combat.CurrentState);
     }
 
     [Theory]
@@ -510,10 +697,11 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
     {
         var coordinatorType = GetRequiredGameplayType("PlayerCombatIntentCoordinator");
         var internalCombatType = GetRequiredGameplayType("IInternalCombatResolutionCoordinator");
+        var continuationType = GetRequiredGameplayType("ICombatContinuationCoordinator");
         var constructor = Assert.Single(coordinatorType.GetConstructors());
         var dependencies = constructor.GetParameters().Select(parameter => parameter.ParameterType).ToArray();
 
-        Assert.Equal([typeof(IGameCoordinator), internalCombatType], dependencies);
+        Assert.Equal([typeof(IGameCoordinator), internalCombatType, continuationType], dependencies);
         Assert.DoesNotContain(typeof(IGameStateStore), dependencies);
         Assert.DoesNotContain(typeof(IDiceRoller), dependencies);
         Assert.DoesNotContain(typeof(ICombatDamageEngine), dependencies);
@@ -549,6 +737,70 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         Assert.Same(games, combat);
     }
 
+    [Fact]
+    public async Task Respond_LastInvestigatorDiesAtRoundWrapWithoutPendingDamage_EndsCombatBeforeContinuation()
+    {
+        using var isolatedFactory = factory.WithWebHostBuilder(builder =>
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<IDiceRoller>();
+                services.AddSingleton<IDiceRoller>(new IntegrationSequenceDiceRoller([100, 1, 100, 1, 100]));
+            }));
+        using var client = isolatedFactory.CreateClient();
+        var room = Assert.IsType<PartialRoomCreated>(await (await client.PostAsJsonAsync(
+            "/api/rooms", new { nickname = "Actor", maxPlayers = 2 })).Content.ReadFromJsonAsync<PartialRoomCreated>());
+        using var initializeRequest = new HttpRequestMessage(HttpMethod.Post, $"/api/rooms/{room.RoomId}/game/initialize")
+        {
+            Content = JsonContent.Create(new
+            {
+                characters = new[] { new { playerId = room.PlayerId, name = "Actor", checkValues = new Dictionary<string, int>
+                {
+                    ["dex"] = 80, ["fighting_brawl"] = 80, ["dodge"] = 40, ["str"] = 60, ["siz"] = 50
+                }, health = new { currentHp = 6, maxHp = 12, con = 60 } } }
+            })
+        };
+        initializeRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", room.PlayerSessionToken);
+        var initialized = Assert.IsType<GameSnapshot>(await (await client.SendAsync(initializeRequest)).Content.ReadFromJsonAsync<GameSnapshot>());
+        var characterId = Assert.Single(initialized.Characters).CharacterId;
+        var games = isolatedFactory.Services.GetRequiredService<IGameCoordinator>();
+        Assert.True((await games.ApplyDamageAsync(new ApplyDamageCommand(room.RoomId, characterId, "test-dying", 6, 1))).IsSuccess);
+        await InvokeInternalCombatTransitionAsync(
+            Assert.IsType<GameCoordinator>(games), "StartCombatAsync", room.RoomId, room.PlayerId, 2L,
+            new[] { characterId }, CreatePartialOpponentDefinitions());
+
+        var stateStore = isolatedFactory.Services.GetRequiredService<IGameStateStore>();
+        for (var exchangeNumber = 0; exchangeNumber < 2; exchangeNumber++)
+        {
+            Assert.True(stateStore.TryGet(room.RoomId, out var beforePass));
+            using var pass = new HttpRequestMessage(HttpMethod.Post, $"/api/rooms/{room.RoomId}/game/combat/pass")
+            {
+                Content = JsonContent.Create(new { expectedGameRevision = beforePass!.Revision, actorCharacterId = characterId })
+            };
+            pass.Headers.Authorization = new AuthenticationHeaderValue("Bearer", room.PlayerSessionToken);
+            Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(pass)).StatusCode);
+
+            Assert.True(stateStore.TryGet(room.RoomId, out var pendingState));
+            var exchangeId = pendingState!.Combat!.PendingExchange!.ExchangeId;
+            using var respond = new HttpRequestMessage(HttpMethod.Post, $"/api/rooms/{room.RoomId}/game/combat/respond")
+            {
+                Content = JsonContent.Create(new { expectedGameRevision = pendingState.Revision, exchangeId, response = "dodge" })
+            };
+            respond.Headers.Authorization = new AuthenticationHeaderValue("Bearer", room.PlayerSessionToken);
+            Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(respond)).StatusCode);
+        }
+
+        Assert.True(stateStore.TryGet(room.RoomId, out var finalState));
+        var finalCombat = finalState!.Combat!;
+        Assert.Equal(9, finalState.Revision);
+        Assert.Equal(3, finalCombat.Round);
+        Assert.False(finalCombat.Active);
+        Assert.Equal("investigators_defeated", finalCombat.EndReason);
+        Assert.Null(finalCombat.PendingExchange);
+        Assert.Empty(finalCombat.DamageDispositions);
+        Assert.True(finalState.Characters.Single().Health.Dead);
+        Assert.False(finalCombat.Participants.Single(participant => participant.CharacterId == characterId).Active);
+    }
+
     private static async Task<object> InvokeMeleeAttackAsync(object coordinator, object intent)
     {
         var task = (Task)GetRequiredGameplayType("PlayerCombatIntentCoordinator")
@@ -572,6 +824,20 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         var task = (Task)GetRequiredGameplayType("PlayerCombatIntentCoordinator")
             .GetMethod("PassAsync")!
             .Invoke(coordinator, [intent])!;
+        await task;
+        return task.GetType().GetProperty("Result")!.GetValue(task)!;
+    }
+
+    private static async Task<object> InvokeResolveExactPendingDamageAsync(
+        object coordinator,
+        Guid roomId,
+        string exchangeId,
+        MultiplayerGameState resolvedState)
+    {
+        var method = GetRequiredGameplayType("PlayerCombatIntentCoordinator").GetMethod(
+            "ResolveExactPendingDamageAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var task = (Task)method.Invoke(coordinator, [roomId, exchangeId, resolvedState])!;
         await task;
         return task.GetType().GetProperty("Result")!.GetValue(task)!;
     }
@@ -850,6 +1116,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
             object intent,
             RecordingGameCoordinator games,
             RecordingCombatProxy combat,
+            RecordingContinuation continuation,
             MultiplayerGameState initialCanonicalState,
             GameSnapshot initialProjection,
             GameSnapshot finalProjection,
@@ -860,6 +1127,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
             Intent = intent;
             Games = games;
             Combat = combat;
+            Continuation = continuation;
             InitialCanonicalState = initialCanonicalState;
             InitialProjection = initialProjection;
             FinalProjection = finalProjection;
@@ -871,6 +1139,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         public object Intent { get; }
         public RecordingGameCoordinator Games { get; }
         public RecordingCombatProxy Combat { get; }
+        public RecordingContinuation Continuation { get; }
         public MultiplayerGameState InitialCanonicalState { get; }
         public GameSnapshot InitialProjection { get; }
         public GameSnapshot FinalProjection { get; }
@@ -962,6 +1231,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
                 GetRequiredGameplayType("IInternalCombatResolutionCoordinator"),
                 typeof(RecordingCombatProxy));
             var combat = (RecordingCombatProxy)combatObject;
+            var continuation = new RecordingContinuation();
             combat.CurrentState = initialCanonicalState;
             combat.BeginState = initialCanonicalState;
             combat.ResolvedState = resolvedState;
@@ -969,7 +1239,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
                 GetRequiredGameplayType("PlayerCombatIntentCoordinator"),
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
                 null,
-                [games, combatObject],
+                [games, combatObject, continuation],
                 null)!;
             var intent = Activator.CreateInstance(
                 GetRequiredGameplayType("PlayerRespondIntent"),
@@ -984,6 +1254,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
                 intent,
                 games,
                 combat,
+                continuation,
                 initialCanonicalState,
                 initialProjection,
                 finalProjection,
@@ -1118,6 +1389,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
             object intent,
             RecordingGameCoordinator games,
             RecordingCombatProxy combat,
+            RecordingContinuation continuation,
             MultiplayerGameState initialCanonicalState,
             GameSnapshot initialProjection,
             GameSnapshot finalProjection,
@@ -1128,6 +1400,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
             Intent = intent;
             Games = games;
             Combat = combat;
+            Continuation = continuation;
             InitialCanonicalState = initialCanonicalState;
             InitialProjection = initialProjection;
             FinalProjection = finalProjection;
@@ -1142,6 +1415,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         public object Intent { get; }
         public RecordingGameCoordinator Games { get; }
         public RecordingCombatProxy Combat { get; }
+        public RecordingContinuation Continuation { get; }
         public MultiplayerGameState InitialCanonicalState { get; }
         public GameSnapshot InitialProjection { get; }
         public GameSnapshot FinalProjection { get; }
@@ -1211,6 +1485,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
                 GetRequiredGameplayType("IInternalCombatResolutionCoordinator"),
                 typeof(RecordingCombatProxy));
             var combat = (RecordingCombatProxy)combatObject;
+            var continuation = new RecordingContinuation();
             combat.CurrentState = initialCanonicalState;
             combat.BeginState = beginState;
             combat.ResolvedState = resolvedState;
@@ -1219,7 +1494,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
                 GetRequiredGameplayType("PlayerCombatIntentCoordinator"),
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
                 null,
-                [games, combatObject],
+                [games, combatObject, continuation],
                 null)!;
             var intent = Activator.CreateInstance(
                 GetRequiredGameplayType("PlayerMeleeAttackIntent"),
@@ -1230,6 +1505,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
                 intent,
                 games,
                 combat,
+                continuation,
                 initialCanonicalState,
                 initialProjection,
                 finalProjection,
@@ -1453,6 +1729,28 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         public Task<bool> RemoveAsync(Guid roomId) => throw new NotSupportedException();
     }
 
+    private sealed class RecordingContinuation : ICombatContinuationCoordinator
+    {
+        public int Calls { get; private set; }
+        public MultiplayerGameState? LastEntryState { get; private set; }
+        public Exception? ExceptionToThrow { get; set; }
+
+        public Task<CombatContinuationOutcome> ContinueAsync(MultiplayerGameState entryState)
+        {
+            Calls++;
+            LastEntryState = entryState;
+            if (ExceptionToThrow is not null)
+            {
+                return Task.FromException<CombatContinuationOutcome>(ExceptionToThrow);
+            }
+
+            return Task.FromResult(new CombatContinuationOutcome(
+                entryState,
+                CombatContinuationStatus.NoChange,
+                0));
+        }
+    }
+
     public class RecordingCombatProxy : DispatchProxy
     {
         public MultiplayerGameState BeginState { get; set; } = null!;
@@ -1508,6 +1806,7 @@ public sealed class PlayerCombatIntentCoordinatorTests(WebApplicationFactory<Pro
         {
             var commands = methodName switch
             {
+                "BeginOpposedExchangeAsync" => BeginCommands,
                 "ResolvePendingExchangeAsync" => ResolveCommands,
                 "ResolveCombatDamageAsync" => DamageCommands,
                 _ => throw new NotSupportedException(methodName)

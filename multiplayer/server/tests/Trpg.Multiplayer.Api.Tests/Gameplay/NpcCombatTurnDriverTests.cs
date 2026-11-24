@@ -80,6 +80,7 @@ public sealed class NpcCombatTurnDriverTests
     [InlineData("character-on-npc")]
     [InlineData("side-kind-contradiction")]
     [InlineData("inconsistent-target-relation")]
+    [InlineData("investigator-on-opponent-side")]
     [InlineData("malformed-active-investigator")]
     [InlineData("no-active-investigator")]
     [InlineData("owner-character-identity-error")]
@@ -111,6 +112,14 @@ public sealed class NpcCombatTurnDriverTests
             "inconsistent-target-relation" => CreateState(
                 order: ["opponent:0", "character:first"],
                 participants: [Npc("opponent:0"), Investigator("character:first") with { Side = "opponent" }]),
+            "investigator-on-opponent-side" => CreateState(
+                order: ["opponent:0", "character:malformed", "character:valid"],
+                participants:
+                [
+                    Npc("opponent:0"),
+                    Investigator("character:malformed") with { Side = "opponent" },
+                    Investigator("character:valid")
+                ]),
             "malformed-active-investigator" => CreateState(
                 order: ["opponent:0", "character:first"],
                 participants: [Npc("opponent:0"), Investigator("character:first") with { OwnerPlayerId = null }]),
