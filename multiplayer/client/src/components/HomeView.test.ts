@@ -668,4 +668,210 @@ describe('lobby views', () => {
     expect(Object.keys(api).join(' ')).not.toMatch(forbidden);
     expect(readFileSync(resolve(process.cwd(), 'src/components/LobbyView.vue'), 'utf8')).not.toMatch(/\b(?:rollDice|parseDice|calculateDamage|applyDamage)\b/i);
   });
+
+  it.each([
+    ['investigators_defeated', 'Investigators defeated'],
+    ['opposition_defeated', 'Opposition defeated'],
+    ['combat_ended_before_resolution', 'Combat ended before resolution'],
+    [null, 'Combat ended'],
+    [undefined, 'Combat ended'],
+    ['unexpected_internal_reason', 'Combat ended'],
+  ])('renders explicit terminal outcome %s as %s only when combat is inactive', (endReason, expectedLabel) => {
+    const api = {
+      getCombatEncounters: vi.fn().mockResolvedValue([]),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [
+        { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+        { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+      ],
+      aiConfiguration: null,
+    };
+    const inactiveWrapper = mount(LobbyView, {
+      props: {
+        currentPlayerId: 'member', busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room,
+        gameSnapshot: {
+          roomId: 'room-1', revision: 7, status: 'Active', createdAt: '2026-12-01T00:00:00Z', characters: [], lastCheck: null,
+          combat: {
+            active: false, round: 3, currentActorParticipantId: null,
+            participants: [
+              { participantId: 'character-1', characterId: 'character-1', label: 'Member', side: 'investigator', active: true, current: false, viewerOwned: true, stats: { dex: 80, fighting: 55, dodge: 45 } },
+              { participantId: 'opponent:0', characterId: null, label: 'Cultist', side: 'opponent', active: false, current: false, viewerOwned: false, stats: null },
+            ],
+            lastExchange: { outcome: 'defender_hits', winnerParticipantId: 'character-1', dispositionPending: false },
+            pending: null,
+            lastDamage: { exchangeId: 'exchange-1', ownerParticipantId: 'character-1', targetParticipantId: 'opponent:0', outcome: 'applied', netDamage: 3, targetDefeated: true },
+            viewerActions: null,
+            endReason: endReason as NonNullable<GameSnapshot['combat']>['endReason'],
+          },
+        },
+      },
+    });
+
+    expect(inactiveWrapper.get('[data-testid="combat-outcome"]').text()).toBe(expectedLabel);
+    expect(inactiveWrapper.get('[data-testid="combat-status"]').text()).not.toContain('CURRENT');
+    expect(inactiveWrapper.get('[data-testid="combat-status"]').text()).toContain('ROUND 3');
+    expect(inactiveWrapper.get('[data-testid="combat-status"]').text()).toContain('ORDER Member → Cultist');
+    expect(inactiveWrapper.get('[data-testid="last-damage"]').text()).toContain('NET 3 · DEFEATED');
+    if (endReason === 'unexpected_internal_reason') {
+      expect(inactiveWrapper.text()).not.toContain('unexpected_internal_reason');
+    }
+
+    const activeWrapper = mount(LobbyView, {
+      props: {
+        currentPlayerId: 'member', busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room,
+        gameSnapshot: {
+          roomId: 'room-1', revision: 7, status: 'Active', createdAt: '2026-12-01T00:00:00Z', characters: [], lastCheck: null,
+          combat: {
+            active: true, round: 3, currentActorParticipantId: 'character-1',
+            participants: [
+              { participantId: 'character-1', characterId: 'character-1', label: 'Member', side: 'investigator', active: true, current: true, viewerOwned: true, stats: { dex: 80, fighting: 55, dodge: 45 } },
+            ],
+            lastExchange: null,
+            pending: null,
+            viewerActions: null,
+            endReason: endReason as NonNullable<GameSnapshot['combat']>['endReason'],
+          },
+        },
+      },
+    });
+
+    expect(activeWrapper.find('[data-testid="combat-outcome"]').exists()).toBe(false);
+    expect(activeWrapper.get('[data-testid="combat-status"]').text()).toContain('CURRENT Member');
+  });
+
+  it('hides attack, pass, response, pending, and current actor controls when inactive even with malformed projected actions', () => {
+    const api = {
+      meleeAttack: vi.fn(),
+      passCombatTurn: vi.fn(),
+      respondToCombat: vi.fn(),
+    } as unknown as RoomsApi;
+    const wrapper = mount(LobbyView, {
+      props: {
+        currentPlayerId: 'member', busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token',
+        room: {
+          roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+          players: [
+            { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+            { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+          ],
+          aiConfiguration: null,
+        },
+        gameSnapshot: {
+          roomId: 'room-1', revision: 8, status: 'Active', createdAt: '2026-12-01T00:00:00Z', characters: [], lastCheck: null,
+          combat: {
+            active: false,
+            round: 2,
+            currentActorParticipantId: 'character-1',
+            participants: [
+              { participantId: 'character-1', characterId: 'character-1', label: 'Member', side: 'investigator', active: true, current: true, viewerOwned: true, stats: { dex: 80, fighting: 55, dodge: 45 } },
+              { participantId: 'opponent:0', characterId: null, label: 'Cultist', side: 'opponent', active: false, current: false, viewerOwned: false, stats: null },
+            ],
+            lastExchange: null,
+            pending: { role: 'defender', status: 'awaiting_response' },
+            viewerActions: {
+              actorCharacterId: 'character-1',
+              canMeleeAttack: true,
+              canPass: true,
+              eligibleTargetParticipantIds: ['opponent:0'],
+              pendingResponse: { exchangeId: 'exchange-1', availableResponses: ['dodge', 'fight_back'] },
+            },
+            endReason: 'opposition_defeated',
+          },
+        },
+      },
+    });
+
+    expect(wrapper.get('[data-testid="combat-outcome"]').text()).toBe('Opposition defeated');
+    expect(wrapper.get('[data-testid="combat-status"]').text()).not.toContain('CURRENT');
+    expect(wrapper.get('[data-testid="combat-status"]').text()).not.toContain('WAITING');
+    expect(wrapper.find('[data-testid="combat-target"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="combat-attack"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="combat-pass"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="combat-response-dodge"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="combat-response-fight_back"]').exists()).toBe(false);
+  });
+
+  it('shows Host Start panel after combat ends, hides it for non-Host, and clears terminal outcome when a fresh active combat begins', async () => {
+    const api = {
+      getCombatEncounters: vi.fn().mockResolvedValue([{ encounterId: 'warehouse-ambush', label: 'Warehouse Ambush' }]),
+      startCombat: vi.fn(),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [
+        { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+        { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+      ],
+      aiConfiguration: null,
+    };
+    const activeSnapshot: GameSnapshot = {
+      roomId: 'room-1', revision: 4, status: 'Active', createdAt: '2026-12-01T00:00:00Z',
+      characters: [
+        { characterId: 'host-character', ownerPlayerId: 'host', name: 'Host Investigator', checkValues: {}, health: { currentHp: 12, maxHp: 12, majorWound: false, unconscious: false, dying: false, dead: false, stabilized: false } },
+      ],
+      combat: {
+        active: true, round: 1, currentActorParticipantId: 'character:host-character',
+        participants: [
+          { participantId: 'character:host-character', characterId: 'host-character', label: 'Host Investigator', side: 'investigator', active: true, current: true, viewerOwned: true, stats: { dex: 60, fighting: 50, dodge: 30 } },
+          { participantId: 'opponent:0', characterId: null, label: 'Cultist', side: 'opponent', active: true, current: false, viewerOwned: false, stats: null },
+        ],
+        lastExchange: null, pending: null, viewerActions: null, endReason: null,
+      },
+    };
+    const endedSnapshot: GameSnapshot = {
+      ...activeSnapshot,
+      revision: 5,
+      combat: {
+        ...activeSnapshot.combat!,
+        active: false,
+        currentActorParticipantId: null,
+        participants: activeSnapshot.combat!.participants.map((p) => ({ ...p, current: false })),
+        endReason: 'investigators_defeated',
+      },
+    };
+    const nextActiveSnapshot: GameSnapshot = {
+      ...activeSnapshot,
+      revision: 6,
+      combat: {
+        ...activeSnapshot.combat!,
+        active: true,
+        round: 1,
+        endReason: null,
+      },
+    };
+
+    const hostWrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'host', gameSnapshot: activeSnapshot, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'host-token', room },
+    });
+    await flushPromises();
+    expect(hostWrapper.find('[data-testid="combat-start-panel"]').exists()).toBe(false);
+    expect(hostWrapper.find('[data-testid="combat-outcome"]').exists()).toBe(false);
+
+    await hostWrapper.setProps({ gameSnapshot: endedSnapshot });
+    await flushPromises();
+    expect(hostWrapper.get('[data-testid="combat-outcome"]').text()).toBe('Investigators defeated');
+    expect(hostWrapper.find('[data-testid="combat-start-panel"]').exists()).toBe(true);
+    expect(hostWrapper.find('[data-testid="combat-start"]').exists()).toBe(true);
+    expect(api.getCombatEncounters).toHaveBeenCalledWith('room-1', 'host-token');
+    expect(api.startCombat).not.toHaveBeenCalled();
+
+    await hostWrapper.setProps({ gameSnapshot: nextActiveSnapshot });
+    await flushPromises();
+    expect(hostWrapper.find('[data-testid="combat-outcome"]').exists()).toBe(false);
+    expect(hostWrapper.find('[data-testid="combat-start-panel"]').exists()).toBe(false);
+    expect(hostWrapper.get('[data-testid="combat-status"]').text()).toContain('COMBAT ACTIVE');
+    expect(hostWrapper.get('[data-testid="combat-status"]').text()).toContain('CURRENT Host Investigator');
+    expect(hostWrapper.text()).not.toContain('Investigators defeated');
+
+    const memberWrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'member', gameSnapshot: endedSnapshot, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room },
+    });
+    await flushPromises();
+    expect(memberWrapper.get('[data-testid="combat-outcome"]').text()).toBe('Investigators defeated');
+    expect(memberWrapper.find('[data-testid="combat-start-panel"]').exists()).toBe(false);
+    expect(memberWrapper.find('[data-testid="combat-start"]').exists()).toBe(false);
+    expect(api.getCombatEncounters).toHaveBeenCalledTimes(1);
+  });
 });

@@ -179,6 +179,11 @@ export interface PlayerCombatPassRequest {
   actorCharacterId: string;
 }
 
+export type CombatEndReason =
+  | 'investigators_defeated'
+  | 'opposition_defeated'
+  | 'combat_ended_before_resolution';
+
 export interface CombatSnapshot {
   active: boolean;
   round: number;
@@ -190,6 +195,7 @@ export interface CombatSnapshot {
   viewerActions?: CombatViewerActionsSnapshot | null;
   encounterId?: string | null;
   combatId?: string | null;
+  endReason?: CombatEndReason | null;
 }
 
 export interface CombatEncounterPickerItem {

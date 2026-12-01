@@ -142,6 +142,19 @@ function combatParticipantLabel(snapshot: GameSnapshot, participantId: string | 
   return snapshot.combat?.participants.find((participant) => participant.participantId === participantId)?.label ?? '—';
 }
 
+function combatOutcomeLabel(endReason?: string | null): string {
+  switch (endReason) {
+    case 'investigators_defeated':
+      return 'Investigators defeated';
+    case 'opposition_defeated':
+      return 'Opposition defeated';
+    case 'combat_ended_before_resolution':
+      return 'Combat ended before resolution';
+    default:
+      return 'Combat ended';
+  }
+}
+
 async function initializeGame(props: { room: RoomSnapshot; api: RoomsApi; token: string }): Promise<void> {
   gameBusy.value = true;
   gameError.value = '';
@@ -204,7 +217,8 @@ async function submitCombatIntent(
 }
 
 function meleeAttack(props: { room: RoomSnapshot; api: RoomsApi; token: string }, snapshot: GameSnapshot): Promise<void> {
-  const actions = snapshot.combat?.viewerActions;
+  if (!snapshot.combat?.active) return Promise.resolve();
+  const actions = snapshot.combat.viewerActions;
   if (!actions?.actorCharacterId || !actions.eligibleTargetParticipantIds.includes(selectedTargetParticipantId.value)) return Promise.resolve();
   return submitCombatIntent(props, () => props.api.meleeAttack(props.room.roomId, props.token, {
     expectedGameRevision: snapshot.revision,
@@ -214,13 +228,15 @@ function meleeAttack(props: { room: RoomSnapshot; api: RoomsApi; token: string }
 }
 
 function passCombatTurn(props: { room: RoomSnapshot; api: RoomsApi; token: string }, snapshot: GameSnapshot): Promise<void> {
-  const actorCharacterId = snapshot.combat?.viewerActions?.actorCharacterId;
+  if (!snapshot.combat?.active) return Promise.resolve();
+  const actorCharacterId = snapshot.combat.viewerActions?.actorCharacterId;
   if (!actorCharacterId) return Promise.resolve();
   return submitCombatIntent(props, () => props.api.passCombatTurn(props.room.roomId, props.token, { expectedGameRevision: snapshot.revision, actorCharacterId }));
 }
 
 function respondToCombat(props: { room: RoomSnapshot; api: RoomsApi; token: string }, snapshot: GameSnapshot, response: 'dodge' | 'fight_back'): Promise<void> {
-  const exchangeId = snapshot.combat?.viewerActions?.pendingResponse?.exchangeId;
+  if (!snapshot.combat?.active) return Promise.resolve();
+  const exchangeId = snapshot.combat.viewerActions?.pendingResponse?.exchangeId;
   if (!exchangeId) return Promise.resolve();
   return submitCombatIntent(props, () => props.api.respondToCombat(props.room.roomId, props.token, { expectedGameRevision: snapshot.revision, exchangeId, response }));
 }
@@ -327,19 +343,22 @@ function respondToCombat(props: { room: RoomSnapshot; api: RoomsApi; token: stri
         <p v-if="gameSnapshot.lastCheck" class="last-check" data-testid="last-check">Last check: {{ gameSnapshot.lastCheck.checkKey }} · {{ gameSnapshot.lastCheck.successLevel }} · {{ gameSnapshot.lastCheck.passed ? 'PASS' : 'FAIL' }} · roll {{ gameSnapshot.lastCheck.roll }}</p>
         <section v-if="gameSnapshot.combat" class="combat-status" data-testid="combat-status">
           <p class="card-kicker">COMBAT {{ gameSnapshot.combat.active ? 'ACTIVE' : 'INACTIVE' }}</p>
+          <p v-if="!gameSnapshot.combat.active" data-testid="combat-outcome">{{ combatOutcomeLabel(gameSnapshot.combat.endReason) }}</p>
           <p>ROUND {{ gameSnapshot.combat.round }}</p>
-          <p>CURRENT {{ combatParticipantLabel(gameSnapshot, gameSnapshot.combat.currentActorParticipantId) }}</p>
+          <p v-if="gameSnapshot.combat.active">CURRENT {{ combatParticipantLabel(gameSnapshot, gameSnapshot.combat.currentActorParticipantId) }}</p>
           <p>ORDER {{ gameSnapshot.combat.participants.map((participant) => participant.label).join(' → ') }}</p>
           <p v-if="gameSnapshot.combat.lastExchange">LAST {{ gameSnapshot.combat.lastExchange.outcome }} · {{ combatParticipantLabel(gameSnapshot, gameSnapshot.combat.lastExchange.winnerParticipantId) }} · {{ gameSnapshot.combat.lastExchange.dispositionPending ? 'PENDING' : 'COMPLETE' }}</p>
-          <p v-if="gameSnapshot.combat.pending">WAITING {{ gameSnapshot.combat.pending.role }} · {{ gameSnapshot.combat.pending.status }}</p>
+          <p v-if="gameSnapshot.combat.active && gameSnapshot.combat.pending">WAITING {{ gameSnapshot.combat.pending.role }} · {{ gameSnapshot.combat.pending.status }}</p>
           <p v-if="gameSnapshot.combat.lastDamage" data-testid="last-damage">LAST DAMAGE {{ combatParticipantLabel(gameSnapshot, gameSnapshot.combat.lastDamage.ownerParticipantId) }} → {{ combatParticipantLabel(gameSnapshot, gameSnapshot.combat.lastDamage.targetParticipantId) }} · {{ gameSnapshot.combat.lastDamage.outcome }} · NET {{ gameSnapshot.combat.lastDamage.netDamage }} · {{ gameSnapshot.combat.lastDamage.targetDefeated ? 'DEFEATED' : 'ACTIVE' }}</p>
-          <select v-if="gameSnapshot.combat.viewerActions?.canMeleeAttack" v-model="selectedTargetParticipantId" data-testid="combat-target" :disabled="gameBusy">
+          <select v-if="gameSnapshot.combat.active && gameSnapshot.combat.viewerActions?.canMeleeAttack" v-model="selectedTargetParticipantId" data-testid="combat-target" :disabled="gameBusy">
             <option disabled value="">Choose target</option>
             <option v-for="participantId in gameSnapshot.combat.viewerActions.eligibleTargetParticipantIds" :key="participantId" :value="participantId">{{ combatParticipantLabel(gameSnapshot, participantId) }}</option>
           </select>
-          <button v-if="gameSnapshot.combat.viewerActions?.canMeleeAttack" class="secondary-button" data-testid="combat-attack" :disabled="gameBusy || !gameSnapshot.combat.viewerActions.eligibleTargetParticipantIds.includes(selectedTargetParticipantId)" type="button" @click="meleeAttack({ room, api, token }, gameSnapshot)">Attack</button>
-          <button v-if="gameSnapshot.combat.viewerActions?.canPass" class="secondary-button" data-testid="combat-pass" :disabled="gameBusy" type="button" @click="passCombatTurn({ room, api, token }, gameSnapshot)">Pass</button>
-          <button v-for="response in gameSnapshot.combat.viewerActions?.pendingResponse?.availableResponses ?? []" :key="response" class="secondary-button" :data-testid="`combat-response-${response}`" :disabled="gameBusy" type="button" @click="respondToCombat({ room, api, token }, gameSnapshot, response)">{{ response === 'dodge' ? 'Dodge' : 'Fight Back' }}</button>
+          <button v-if="gameSnapshot.combat.active && gameSnapshot.combat.viewerActions?.canMeleeAttack" class="secondary-button" data-testid="combat-attack" :disabled="gameBusy || !gameSnapshot.combat.viewerActions.eligibleTargetParticipantIds.includes(selectedTargetParticipantId)" type="button" @click="meleeAttack({ room, api, token }, gameSnapshot)">Attack</button>
+          <button v-if="gameSnapshot.combat.active && gameSnapshot.combat.viewerActions?.canPass" class="secondary-button" data-testid="combat-pass" :disabled="gameBusy" type="button" @click="passCombatTurn({ room, api, token }, gameSnapshot)">Pass</button>
+          <template v-if="gameSnapshot.combat.active">
+            <button v-for="response in gameSnapshot.combat.viewerActions?.pendingResponse?.availableResponses ?? []" :key="response" class="secondary-button" :data-testid="`combat-response-${response}`" :disabled="gameBusy" type="button" @click="respondToCombat({ room, api, token }, gameSnapshot, response)">{{ response === 'dodge' ? 'Dodge' : 'Fight Back' }}</button>
+          </template>
         </section>
       </template>
       <template v-else>

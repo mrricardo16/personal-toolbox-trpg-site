@@ -213,7 +213,8 @@ public sealed record CombatSnapshot(
     CombatDamageSnapshot? LastDamage = null,
     CombatViewerActionsSnapshot? ViewerActions = null,
     string? EncounterId = null,
-    Guid? CombatId = null);
+    Guid? CombatId = null,
+    string? EndReason = null);
 
 public sealed record ApplyDamageCommand(
     Guid RoomId,
