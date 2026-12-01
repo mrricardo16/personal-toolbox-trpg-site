@@ -26,6 +26,177 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     private readonly List<HubConnection> connections = [];
 
     [Fact]
+    public async Task Investigation_OwnerPrivateClueParityAcrossHttpLiveSignalRAndReconnectWithNoCheckResolvedBroadcast()
+    {
+        using var app = CreateDeterministicFactory([20], []);
+        var room = await CreateRoomAsync("Host", 4, app);
+        var memberA = await JoinRoomAsync(room.InviteCode, "MemberA", app);
+        var memberB = await JoinRoomAsync(room.InviteCode, "MemberB", app);
+        var stats = new Dictionary<string, int>
+        {
+            ["spotHidden"] = 60,
+            ["dex"] = 60,
+            ["fighting_brawl"] = 50,
+            ["dodge"] = 30,
+            ["str"] = 55,
+            ["siz"] = 55
+        };
+        using var initResponse = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/initialize",
+            room.PlayerSessionToken,
+            new
+            {
+                characters = new[]
+                {
+                    new { playerId = memberA.PlayerId, name = "Investigator A", checkValues = stats, health = new { currentHp = 12, maxHp = 12, con = 60 } },
+                    new { playerId = memberB.PlayerId, name = "Investigator B", checkValues = stats, health = new { currentHp = 12, maxHp = 12, con = 60 } }
+                }
+            },
+            app);
+        Assert.Equal(HttpStatusCode.Created, initResponse.StatusCode);
+        var initialized = Assert.IsType<GameSnapshot>(await initResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+        var charAId = initialized.Characters.Single(character => character.OwnerPlayerId == memberA.PlayerId).CharacterId;
+        var charBId = initialized.Characters.Single(character => character.OwnerPlayerId == memberB.PlayerId).CharacterId;
+
+        var checkResolvedEvents = new ConcurrentQueue<CheckResolvedEvent>();
+
+        HubConnection BuildConnection(TaskCompletionSource<GameSnapshot> targetRev2)
+        {
+            var connection = new HubConnectionBuilder()
+                .WithUrl(new Uri(app.Server.BaseAddress, "/hubs/room"), options =>
+                {
+                    options.Transports = HttpTransportType.LongPolling;
+                    options.HttpMessageHandlerFactory = _ => app.Server.CreateHandler();
+                })
+                .Build();
+            connections.Add(connection);
+            connection.On<GameSnapshot>("GameSnapshot", snapshot =>
+            {
+                if (snapshot.Revision == 2)
+                {
+                    targetRev2.TrySetResult(snapshot);
+                }
+            });
+            connection.On<CheckResolvedEvent>("CheckResolved", evt => checkResolvedEvents.Enqueue(evt));
+            return connection;
+        }
+
+        var ownerLiveRev2 = NewCompletion<GameSnapshot>();
+        var memberBLiveRev2 = NewCompletion<GameSnapshot>();
+        var hostLiveRev2 = NewCompletion<GameSnapshot>();
+
+        var ownerConn = BuildConnection(ownerLiveRev2);
+        var memberBConn = BuildConnection(memberBLiveRev2);
+        var hostConn = BuildConnection(hostLiveRev2);
+
+        await ownerConn.StartAsync();
+        await ownerConn.InvokeAsync<RoomSnapshot>("AttachSession", memberA.PlayerSessionToken);
+        await memberBConn.StartAsync();
+        await memberBConn.InvokeAsync<RoomSnapshot>("AttachSession", memberB.PlayerSessionToken);
+        await hostConn.StartAsync();
+        await hostConn.InvokeAsync<RoomSnapshot>("AttachSession", room.PlayerSessionToken);
+
+        using var searchResponse = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/investigation/search",
+            memberA.PlayerSessionToken,
+            new { expectedGameRevision = 1, characterId = charAId, actionId = "search-desk" },
+            app);
+        Assert.Equal(HttpStatusCode.OK, searchResponse.StatusCode);
+        var httpOwnerSnapshot = Assert.IsType<GameSnapshot>(await searchResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+
+        var liveOwnerSnapshot = await ownerLiveRev2.Task.WaitAsync(EventTimeout);
+        var liveMemberBSnapshot = await memberBLiveRev2.Task.WaitAsync(EventTimeout);
+        var liveHostSnapshot = await hostLiveRev2.Task.WaitAsync(EventTimeout);
+
+        // No CheckResolved semantic broadcast for private investigation!
+        await Task.Delay(150);
+        Assert.Empty(checkResolvedEvents);
+
+        // Verify owner HTTP and live SignalR snapshots match and contain private clue.
+        var webOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        Assert.Equal(2, httpOwnerSnapshot.Revision);
+        Assert.Null(httpOwnerSnapshot.LastCheck);
+        Assert.NotNull(httpOwnerSnapshot.Investigation);
+        Assert.Empty(httpOwnerSnapshot.Investigation!.AvailableActions);
+        var ownerClue = Assert.Single(httpOwnerSnapshot.Investigation.DiscoveredClues);
+        Assert.Equal("shipping-note", ownerClue.ClueId);
+        Assert.Equal(httpOwnerSnapshot.Investigation.LastAttempt!.CheckId, ownerClue.SourceCheckId);
+        Assert.Equal(
+            JsonSerializer.Serialize(httpOwnerSnapshot, webOptions),
+            JsonSerializer.Serialize(liveOwnerSnapshot, webOptions));
+
+        // Verify MemberB and non-owner Host stay isolated.
+        Assert.NotNull(liveMemberBSnapshot.Investigation);
+        var memberBAction = Assert.Single(liveMemberBSnapshot.Investigation!.AvailableActions);
+        Assert.Equal(charBId, memberBAction.CharacterId);
+        Assert.Null(liveMemberBSnapshot.Investigation.LastAttempt);
+        Assert.Empty(liveMemberBSnapshot.Investigation.DiscoveredClues);
+        var memberBJson = JsonSerializer.Serialize(liveMemberBSnapshot, webOptions);
+        Assert.DoesNotContain("shipping-note", memberBJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("late-night delivery", memberBJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(ownerClue.SourceCheckId.ToString(), memberBJson, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Null(liveHostSnapshot.Investigation);
+        var hostJson = JsonSerializer.Serialize(liveHostSnapshot, webOptions);
+        Assert.DoesNotContain("shipping-note", hostJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("late-night delivery", hostJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(ownerClue.SourceCheckId.ToString(), hostJson, StringComparison.OrdinalIgnoreCase);
+
+        // Verify HTTP GET parity and reconnect AttachSession parity without extra dice or publications.
+        var tracker = app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>();
+        var dice = (SequenceDiceRoller)app.Services.GetRequiredService<IDiceRoller>();
+        var publicationsAfterSearch = tracker.GetPublishedRevisions().ToArray();
+        Assert.Equal(1, dice.PercentileCalls);
+
+        async Task<GameSnapshot> GetSnapshotAsync(string token)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"/api/rooms/{room.RoomId}/game");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var res = await app.CreateClient().SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+            return Assert.IsType<GameSnapshot>(await res.Content.ReadFromJsonAsync<GameSnapshot>());
+        }
+
+        var getOwner = await GetSnapshotAsync(memberA.PlayerSessionToken);
+        var getMemberB = await GetSnapshotAsync(memberB.PlayerSessionToken);
+        var getHost = await GetSnapshotAsync(room.PlayerSessionToken);
+        Assert.Equal(JsonSerializer.Serialize(httpOwnerSnapshot, webOptions), JsonSerializer.Serialize(getOwner, webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveMemberBSnapshot, webOptions), JsonSerializer.Serialize(getMemberB, webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveHostSnapshot, webOptions), JsonSerializer.Serialize(getHost, webOptions));
+
+        var ownerAttachRev2 = NewCompletion<GameSnapshot>();
+        var hostAttachRev2 = NewCompletion<GameSnapshot>();
+        var ownerReconnect = BuildConnection(ownerAttachRev2);
+        var hostReconnect = BuildConnection(hostAttachRev2);
+        await ownerReconnect.StartAsync();
+        await ownerReconnect.InvokeAsync<RoomSnapshot>("AttachSession", memberA.PlayerSessionToken);
+        await hostReconnect.StartAsync();
+        await hostReconnect.InvokeAsync<RoomSnapshot>("AttachSession", room.PlayerSessionToken);
+        var reattachedOwner = await ownerAttachRev2.Task.WaitAsync(EventTimeout);
+        var reattachedHost = await hostAttachRev2.Task.WaitAsync(EventTimeout);
+        Assert.Equal(JsonSerializer.Serialize(httpOwnerSnapshot, webOptions), JsonSerializer.Serialize(reattachedOwner, webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveHostSnapshot, webOptions), JsonSerializer.Serialize(reattachedHost, webOptions));
+
+        // Stale retry and current-revision duplicate retry cause zero extra dice or publications.
+        using var staleRetry = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/investigation/search",
+            memberA.PlayerSessionToken,
+            new { expectedGameRevision = 1, characterId = charAId, actionId = "search-desk" },
+            app);
+        Assert.Equal(HttpStatusCode.Conflict, staleRetry.StatusCode);
+        using var dupRetry = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/investigation/search",
+            memberA.PlayerSessionToken,
+            new { expectedGameRevision = 2, characterId = charAId, actionId = "search-desk" },
+            app);
+        Assert.Equal(HttpStatusCode.Conflict, dupRetry.StatusCode);
+
+        Assert.Equal(1, dice.PercentileCalls);
+        Assert.Equal(publicationsAfterSearch, tracker.GetPublishedRevisions());
+        Assert.Empty(checkResolvedEvents);
+    }
+
+    [Fact]
     public async Task NpcCombat_LostHttpSuccessThenOldRevisionRetryReplaysNeitherPassNorBegin()
     {
         using var app = CreateDeterministicFactory([], [], ObserveContinuation);

@@ -102,6 +102,44 @@ export interface GameCheckRecord {
   createdAt: string;
 }
 
+export interface InvestigationActionSnapshot {
+  actionId: string;
+  label: string;
+  characterId: string;
+}
+
+export interface InvestigationAttemptResultSnapshot {
+  actionId: string;
+  checkId: string;
+  characterId: string;
+  checkKey: string;
+  target: number;
+  roll: number;
+  successLevel: string;
+  passed: boolean;
+  gameRevision: number;
+}
+
+export interface InvestigationClueSnapshot {
+  clueId: string;
+  title: string;
+  text: string;
+  sourceCheckId: string;
+}
+
+export interface InvestigationSnapshot {
+  sceneId: string;
+  availableActions: InvestigationActionSnapshot[];
+  lastAttempt: InvestigationAttemptResultSnapshot | null;
+  discoveredClues: InvestigationClueSnapshot[];
+}
+
+export interface SearchInvestigationRequest {
+  expectedGameRevision: number;
+  characterId: string;
+  actionId: string;
+}
+
 export interface GameSnapshot {
   roomId: string;
   revision: number;
@@ -110,6 +148,7 @@ export interface GameSnapshot {
   characters: CharacterSnapshot[];
   lastCheck?: GameCheckRecord | null;
   combat?: CombatSnapshot | null;
+  investigation?: InvestigationSnapshot | null;
 }
 
 export interface CombatParticipantStatsSnapshot {

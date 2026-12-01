@@ -874,4 +874,190 @@ describe('lobby views', () => {
     expect(memberWrapper.find('[data-testid="combat-start"]').exists()).toBe(false);
     expect(api.getCombatEncounters).toHaveBeenCalledTimes(1);
   });
+
+  it('renders server-projected investigation action, submits exact three fields, and displays private result and clue', async () => {
+    const discoveredSnapshot: GameSnapshot = {
+      roomId: 'room-1',
+      revision: 2,
+      status: 'Active',
+      createdAt: '2026-12-01T00:00:00Z',
+      characters: [
+        {
+          characterId: 'member-char',
+          ownerPlayerId: 'member',
+          name: 'Member Investigator',
+          checkValues: { spotHidden: 60 },
+          health: { currentHp: 12, maxHp: 12, majorWound: false, unconscious: false, dying: false, dead: false, stabilized: false },
+        },
+      ],
+      lastCheck: null,
+      combat: null,
+      investigation: {
+        sceneId: 'warehouse-office',
+        availableActions: [],
+        lastAttempt: {
+          actionId: 'search-desk',
+          checkId: 'check-1',
+          characterId: 'member-char',
+          checkKey: 'spotHidden',
+          target: 60,
+          roll: 20,
+          successLevel: 'hard',
+          passed: true,
+          gameRevision: 2,
+        },
+        discoveredClues: [
+          {
+            clueId: 'shipping-note',
+            title: 'Shipping Note',
+            text: 'A shipment note points to a late-night delivery.',
+            sourceCheckId: 'check-1',
+          },
+        ],
+      },
+    };
+    const api = {
+      searchInvestigation: vi.fn().mockResolvedValue(discoveredSnapshot),
+      getGame: vi.fn(),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [
+        { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+        { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+      ],
+      aiConfiguration: null,
+    };
+    const initialSnapshot: GameSnapshot = {
+      ...discoveredSnapshot,
+      revision: 1,
+      investigation: {
+        sceneId: 'warehouse-office',
+        availableActions: [
+          { actionId: 'search-desk', label: 'Search the desk', characterId: 'member-char' },
+        ],
+        lastAttempt: null,
+        discoveredClues: [],
+      },
+    };
+
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'member', gameSnapshot: initialSnapshot, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room },
+    });
+
+    expect(wrapper.get('[data-testid="investigation-panel"]').text()).toContain('warehouse-office');
+    expect(wrapper.get('[data-testid="investigation-action-search-desk"]').text()).toContain('Search the desk');
+    expect(wrapper.find('[data-testid="investigation-clues"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="investigation-no-clues"]').text()).toContain('No private clues discovered yet.');
+
+    await wrapper.get('[data-testid="investigation-action-search-desk"]').trigger('click');
+    await flushPromises();
+
+    expect(api.searchInvestigation).toHaveBeenCalledTimes(1);
+    expect(api.searchInvestigation).toHaveBeenCalledWith('room-1', 'member-token', {
+      expectedGameRevision: 1,
+      characterId: 'member-char',
+      actionId: 'search-desk',
+    });
+    expect(wrapper.emitted('gameSnapshot')?.[0]).toEqual([discoveredSnapshot]);
+
+    await wrapper.setProps({ gameSnapshot: discoveredSnapshot });
+    expect(wrapper.find('[data-testid="investigation-action-search-desk"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="investigation-attempt"]').text()).toContain('spotHidden');
+    expect(wrapper.get('[data-testid="investigation-attempt"]').text()).toContain('SUCCEEDED');
+    expect(wrapper.get('[data-testid="investigation-clue-shipping-note"]').text()).toContain('A shipment note points to a late-night delivery.');
+
+    const noInvestigationView = mount(LobbyView, {
+      props: {
+        currentPlayerId: 'host',
+        gameSnapshot: { ...discoveredSnapshot, investigation: null },
+        busy: false,
+        errorMessage: '',
+        connectionStatus: 'connected',
+        api: { getCombatEncounters: vi.fn().mockResolvedValue([]) } as unknown as RoomsApi,
+        token: 'host-token',
+        room,
+      },
+    });
+    await flushPromises();
+    expect(noInvestigationView.find('[data-testid="investigation-panel"]').exists()).toBe(false);
+    expect(noInvestigationView.text()).not.toContain('late-night delivery');
+  });
+
+  it.each([
+    ['stale conflict', new ApiRequestError(409, 'Room unavailable', 'stale_game_revision', 2), 'Game changed; review the current state and choose again.'],
+    ['503 publication failure', new ApiRequestError(503, 'Server unavailable', 'investigation_publication_failed'), 'Investigation result could not be confirmed; refreshed the current game state.'],
+    ['500 consistency failure', new ApiRequestError(500, 'Server unavailable', 'investigation_consistency_failure'), 'Investigation result could not be confirmed; refreshed the current game state.'],
+    ['transport failure', new ApiRequestError(0, 'Network error'), 'Investigation result could not be confirmed; refreshed the current game state.'],
+  ])('refreshes once via GET without auto-retrying investigation on %s', async (_label, failure, expectedMessage) => {
+    const refreshed: GameSnapshot = {
+      roomId: 'room-1',
+      revision: 2,
+      status: 'Active',
+      createdAt: '2026-12-01T00:00:00Z',
+      characters: [
+        {
+          characterId: 'member-char',
+          ownerPlayerId: 'member',
+          name: 'Member Investigator',
+          checkValues: { spotHidden: 60 },
+          health: { currentHp: 12, maxHp: 12, majorWound: false, unconscious: false, dying: false, dead: false, stabilized: false },
+        },
+      ],
+      combat: null,
+      investigation: {
+        sceneId: 'warehouse-office',
+        availableActions: [],
+        lastAttempt: {
+          actionId: 'search-desk',
+          checkId: 'check-2',
+          characterId: 'member-char',
+          checkKey: 'spotHidden',
+          target: 60,
+          roll: 45,
+          successLevel: 'regular',
+          passed: false,
+          gameRevision: 2,
+        },
+        discoveredClues: [],
+      },
+    };
+    const api = {
+      searchInvestigation: vi.fn().mockRejectedValueOnce(failure),
+      getGame: vi.fn().mockResolvedValueOnce(refreshed),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [
+        { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+        { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+      ],
+      aiConfiguration: null,
+    };
+    const initial: GameSnapshot = {
+      ...refreshed,
+      revision: 1,
+      investigation: {
+        sceneId: 'warehouse-office',
+        availableActions: [
+          { actionId: 'search-desk', label: 'Search the desk', characterId: 'member-char' },
+        ],
+        lastAttempt: null,
+        discoveredClues: [],
+      },
+    };
+
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'member', gameSnapshot: initial, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room },
+    });
+
+    await wrapper.get('[data-testid="investigation-action-search-desk"]').trigger('click');
+    await flushPromises();
+
+    expect(api.searchInvestigation).toHaveBeenCalledTimes(1);
+    expect(api.getGame).toHaveBeenCalledTimes(1);
+    expect(api.getGame).toHaveBeenCalledWith('room-1', 'member-token');
+    expect(wrapper.emitted('gameSnapshot')?.[0]).toEqual([refreshed]);
+    expect(wrapper.text()).toContain(expectedMessage);
+  });
 });

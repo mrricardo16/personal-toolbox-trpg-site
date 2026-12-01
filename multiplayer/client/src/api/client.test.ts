@@ -246,4 +246,64 @@ describe('RoomsApi', () => {
     expect(error).not.toHaveProperty('currentGameRevision');
     expect(Object.keys(error as ApiRequestError).sort()).toEqual(['name', 'safeCode', 'serverCode', 'status']);
   });
+
+  it('posts only the three strict investigation search fields and keeps bearer token out of URL and body', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ revision: 2 }), { status: 200 }));
+    const api = new RoomsApi(new ApiClient(fetcher));
+
+    await api.searchInvestigation('room-1', 'member-token', {
+      expectedGameRevision: 1,
+      characterId: 'char-1',
+      actionId: 'search-desk',
+      ...({
+        playerId: 'spoofed-player',
+        roll: 1,
+        target: 99,
+        difficulty: 'regular',
+        bonusDice: 2,
+        penaltyDice: 0,
+        clueId: 'shipping-note',
+        content: 'spoofed',
+      } as Record<string, unknown>),
+    });
+
+    expect(fetcher).toHaveBeenCalledWith('/api/rooms/room-1/game/investigation/search', expect.objectContaining({
+      method: 'POST',
+      headers: expect.objectContaining({ Authorization: 'Bearer member-token' }),
+    }));
+    const [url, init] = fetcher.mock.calls[0];
+    expect(String(url)).not.toContain('member-token');
+    expect(String(init?.body)).not.toContain('member-token');
+    const body = JSON.parse(String(init?.body));
+    expect(Object.keys(body).sort()).toEqual(['actionId', 'characterId', 'expectedGameRevision']);
+    expect(body).toEqual({
+      expectedGameRevision: 1,
+      characterId: 'char-1',
+      actionId: 'search-desk',
+    });
+  });
+
+  it.each([
+    [409, 'investigation_already_attempted', 'Room unavailable'],
+    [409, 'investigation_capacity_reached', 'Room unavailable'],
+    [500, 'investigation_consistency_failure', 'Server unavailable'],
+    [503, 'investigation_publication_failed', 'Server unavailable'],
+  ] as const)('preserves the allowlisted investigation error %s %s without leaking details', async (status, code, safeCode) => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ code, detail: 'internal stack detail' }),
+      { status },
+    ));
+    const api = new ApiClient(fetcher);
+
+    let error: unknown;
+    try {
+      await api.request('/api/rooms/room-1/game/investigation/search');
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toMatchObject({ status, safeCode, serverCode: code });
+    expect(error).not.toHaveProperty('detail');
+    expect(JSON.stringify(error)).not.toContain('internal stack detail');
+  });
 });

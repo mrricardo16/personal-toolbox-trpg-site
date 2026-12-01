@@ -28,6 +28,7 @@ builder.Services.AddSingleton<GameCoordinator>();
 builder.Services.AddSingleton<IGameCoordinator>(services => services.GetRequiredService<GameCoordinator>());
 builder.Services.AddSingleton<IInternalCombatResolutionCoordinator>(services => services.GetRequiredService<GameCoordinator>());
 builder.Services.AddSingleton<IInternalNpcCombatTurnExecutor>(services => services.GetRequiredService<GameCoordinator>());
+builder.Services.AddSingleton<IInternalInvestigationCoordinator>(services => services.GetRequiredService<GameCoordinator>());
 builder.Services.AddSingleton<ICombatEncounterCatalog>(CombatEncounterCatalog.CreateBuiltIn());
 builder.Services.AddSingleton<CombatStartOperationStore>();
 builder.Services.AddSingleton<NpcCombatTurnDriver>();

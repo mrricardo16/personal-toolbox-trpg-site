@@ -84,7 +84,8 @@ public sealed class MultiplayerGameState
         DateTimeOffset createdAt,
         IEnumerable<CharacterState> characters,
         GameCheckRecord? lastCheck = null,
-        CombatSession? combat = null)
+        CombatSession? combat = null,
+        InvestigationState? investigation = null)
     {
         RoomId = roomId;
         Revision = revision;
@@ -93,6 +94,7 @@ public sealed class MultiplayerGameState
         Characters = new ReadOnlyCollection<CharacterState>((characters ?? []).ToArray());
         LastCheck = lastCheck;
         Combat = combat;
+        Investigation = investigation ?? InvestigationState.Empty;
     }
 
     public Guid RoomId { get; }
@@ -108,4 +110,6 @@ public sealed class MultiplayerGameState
     public GameCheckRecord? LastCheck { get; }
 
     public CombatSession? Combat { get; }
+
+    public InvestigationState Investigation { get; }
 }

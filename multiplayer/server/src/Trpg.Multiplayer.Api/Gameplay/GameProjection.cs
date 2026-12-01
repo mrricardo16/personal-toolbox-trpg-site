@@ -23,7 +23,8 @@ public sealed record GameSnapshot(
     DateTimeOffset CreatedAt,
     IReadOnlyList<CharacterSnapshot> Characters,
     GameCheckRecord? LastCheck = null,
-    CombatSnapshot? Combat = null);
+    CombatSnapshot? Combat = null,
+    InvestigationSnapshot? Investigation = null);
 
 public static class GameProjection
 {
@@ -54,7 +55,67 @@ public static class GameProjection
                         : null))
                 .ToArray(),
             IsHostObserver(state.Combat, viewerPlayerId, isHost) ? null : state.LastCheck,
-            BuildCombat(state.Combat, viewerPlayerId, isHost));
+            BuildCombat(state.Combat, viewerPlayerId, isHost),
+            BuildInvestigation(state, viewerPlayerId));
+    }
+
+    private static InvestigationSnapshot? BuildInvestigation(MultiplayerGameState state, Guid viewerPlayerId)
+    {
+        var ownedCharacters = state.Characters
+            .Where(character => character.OwnerPlayerId == viewerPlayerId)
+            .ToArray();
+        if (ownedCharacters.Length == 0)
+        {
+            return null;
+        }
+
+        var hasAttempt = state.Investigation.AttemptsByPlayer.TryGetValue(viewerPlayerId, out var viewerAttempt);
+        IReadOnlyList<InvestigationActionSnapshot> availableActions;
+        if (state.Combat is not { Active: true }
+            && !hasAttempt
+            && state.Investigation.Attempts.Count < InvestigationDefinition.MaxAttempts)
+        {
+            var action = InvestigationDefinition.SearchDesk;
+            availableActions = Array.AsReadOnly(
+                ownedCharacters
+                    .Where(character => InvestigationDefinition.TryGetEligibleTarget(character, action, out _))
+                    .Select(character => new InvestigationActionSnapshot(
+                        action.ActionId,
+                        action.Label,
+                        character.CharacterId))
+                    .ToArray());
+        }
+        else
+        {
+            availableActions = Array.Empty<InvestigationActionSnapshot>();
+        }
+
+        var lastAttempt = hasAttempt && viewerAttempt is not null
+            ? new InvestigationAttemptResultSnapshot(
+                viewerAttempt.ActionId,
+                viewerAttempt.Check.CheckId,
+                viewerAttempt.CharacterId,
+                viewerAttempt.Check.CheckKey,
+                viewerAttempt.Check.Target,
+                viewerAttempt.Check.Roll,
+                viewerAttempt.Check.SuccessLevel,
+                viewerAttempt.Check.Passed,
+                viewerAttempt.GameRevision)
+            : null;
+
+        IReadOnlyList<InvestigationClueSnapshot> discoveredClues = hasAttempt && viewerAttempt?.DiscoveredClue is { } clue
+            ? Array.AsReadOnly([new InvestigationClueSnapshot(
+                clue.ClueId,
+                clue.Title,
+                clue.Text,
+                clue.SourceCheckId)])
+            : Array.Empty<InvestigationClueSnapshot>();
+
+        return new InvestigationSnapshot(
+            state.Investigation.SceneId,
+            availableActions,
+            lastAttempt,
+            discoveredClues);
     }
 
     private static bool IsHostObserver(CombatSession? session, Guid viewerPlayerId, bool isHost) =>

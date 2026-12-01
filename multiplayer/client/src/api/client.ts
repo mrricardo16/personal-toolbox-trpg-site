@@ -1,5 +1,24 @@
 export type FetchLike = typeof fetch;
 
+export type StructuredServerCode =
+  | 'stale_game_revision'
+  | 'request_in_progress'
+  | 'combat_consistency_failure'
+  | 'investigation_already_attempted'
+  | 'investigation_capacity_reached'
+  | 'investigation_consistency_failure'
+  | 'investigation_publication_failed';
+
+function isStructuredServerCode(value: unknown): value is StructuredServerCode {
+  return value === 'stale_game_revision'
+    || value === 'request_in_progress'
+    || value === 'combat_consistency_failure'
+    || value === 'investigation_already_attempted'
+    || value === 'investigation_capacity_reached'
+    || value === 'investigation_consistency_failure'
+    || value === 'investigation_publication_failed';
+}
+
 export class ApiRequestError extends Error {
   constructor(
     public readonly status: number,
@@ -9,7 +28,7 @@ export class ApiRequestError extends Error {
   ) {
     super(safeCode);
     this.name = 'ApiRequestError';
-    if (serverCode === 'stale_game_revision' || serverCode === 'request_in_progress' || serverCode === 'combat_consistency_failure') {
+    if (isStructuredServerCode(serverCode)) {
       this.serverCode = serverCode;
     }
     if (typeof currentGameRevision === 'number' && Number.isFinite(currentGameRevision)) {
@@ -17,7 +36,7 @@ export class ApiRequestError extends Error {
     }
   }
 
-  declare public readonly serverCode?: 'stale_game_revision' | 'request_in_progress' | 'combat_consistency_failure';
+  declare public readonly serverCode?: StructuredServerCode;
   declare public readonly currentGameRevision?: number;
 }
 
@@ -27,7 +46,7 @@ async function readStructuredError(response: Response): Promise<Pick<ApiRequestE
     if (typeof body !== 'object' || body === null) return {};
     const record = body as Record<string, unknown>;
     return {
-      ...(record.code === 'stale_game_revision' || record.code === 'request_in_progress' || record.code === 'combat_consistency_failure' ? { serverCode: record.code } : {}),
+      ...(isStructuredServerCode(record.code) ? { serverCode: record.code } : {}),
       ...(typeof record.currentGameRevision === 'number' && Number.isFinite(record.currentGameRevision) ? { currentGameRevision: record.currentGameRevision } : {}),
     };
   } catch {

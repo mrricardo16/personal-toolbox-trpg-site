@@ -15,6 +15,7 @@ import type {
   RoomAiConfiguration,
   RoomSnapshot,
   ResolveCheckRequest,
+  SearchInvestigationRequest,
   SetReadyRequest,
   StartCombatRequest,
   UpdateRoomAiConfigurationRequest,
@@ -114,6 +115,22 @@ export class RoomsApi {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(request),
+    });
+  }
+
+  searchInvestigation(roomId: string, token: string, request: SearchInvestigationRequest): Promise<GameSnapshot> {
+    const payload: SearchInvestigationRequest = {
+      expectedGameRevision: request.expectedGameRevision,
+      characterId: request.characterId,
+      actionId: request.actionId,
+    };
+    return this.client.request(`/api/rooms/${roomId}/game/investigation/search`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
     });
   }
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, toRefs, watch } from 'vue';
-import type { GameSnapshot, PlayerSnapshot, RoomSnapshot, StartCombatRequest } from '../contracts/rooms';
+import type { GameSnapshot, InvestigationActionSnapshot, PlayerSnapshot, RoomSnapshot, StartCombatRequest } from '../contracts/rooms';
 import type { RoomConnectionStatus } from '../realtime/roomConnection';
 import { RoomsApi } from '../api/rooms';
 import HostAiConfigPanel from './HostAiConfigPanel.vue';
@@ -192,6 +192,48 @@ async function resolveCheck(
   }
 }
 
+async function searchInvestigation(
+  props: { room: RoomSnapshot; api: RoomsApi; token: string },
+  snapshot: GameSnapshot,
+  action: InvestigationActionSnapshot,
+): Promise<void> {
+  gameBusy.value = true;
+  gameError.value = '';
+  try {
+    emit('gameSnapshot', await props.api.searchInvestigation(props.room.roomId, props.token, {
+      expectedGameRevision: snapshot.revision,
+      characterId: action.characterId,
+      actionId: action.actionId,
+    }));
+  } catch (error) {
+    const shouldRefresh =
+      (error instanceof ApiRequestError && (
+        (error.status === 409 && error.serverCode === 'stale_game_revision')
+        || error.status === 0
+        || error.status >= 500
+      ))
+      || !(error instanceof ApiRequestError);
+    if (shouldRefresh) {
+      try {
+        emit('gameSnapshot', await props.api.getGame(props.room.roomId, props.token));
+        gameError.value = error instanceof ApiRequestError && error.serverCode === 'stale_game_revision'
+          ? 'Game changed; review the current state and choose again.'
+          : 'Investigation result could not be confirmed; refreshed the current game state.';
+      } catch (refreshError) {
+        gameError.value = safeApiMessage(refreshError);
+      }
+    } else if (error instanceof ApiRequestError && error.serverCode === 'investigation_already_attempted') {
+      gameError.value = 'Investigation already attempted.';
+    } else if (error instanceof ApiRequestError && error.serverCode === 'investigation_capacity_reached') {
+      gameError.value = 'Investigation attempt limit reached.';
+    } else {
+      gameError.value = safeApiMessage(error);
+    }
+  } finally {
+    gameBusy.value = false;
+  }
+}
+
 async function submitCombatIntent(
   props: { room: RoomSnapshot; api: RoomsApi; token: string },
   submit: () => Promise<GameSnapshot>,
@@ -341,6 +383,31 @@ function respondToCombat(props: { room: RoomSnapshot; api: RoomsApi; token: stri
           </template>
         </section>
         <p v-if="gameSnapshot.lastCheck" class="last-check" data-testid="last-check">Last check: {{ gameSnapshot.lastCheck.checkKey }} · {{ gameSnapshot.lastCheck.successLevel }} · {{ gameSnapshot.lastCheck.passed ? 'PASS' : 'FAIL' }} · roll {{ gameSnapshot.lastCheck.roll }}</p>
+        <section v-if="gameSnapshot.investigation" class="investigation-panel" data-testid="investigation-panel">
+          <p class="card-kicker">INVESTIGATION · {{ gameSnapshot.investigation.sceneId }}</p>
+          <div v-if="gameSnapshot.investigation.availableActions.length > 0" class="investigation-actions" data-testid="investigation-actions">
+            <button
+              v-for="action in gameSnapshot.investigation.availableActions"
+              :key="`${action.characterId}:${action.actionId}`"
+              class="secondary-button"
+              :data-testid="`investigation-action-${action.actionId}`"
+              :disabled="gameBusy"
+              type="button"
+              @click="searchInvestigation({ room, api, token }, gameSnapshot, action)"
+            >
+              {{ action.label }} <span>→</span>
+            </button>
+          </div>
+          <p v-if="gameSnapshot.investigation.lastAttempt" class="investigation-attempt" data-testid="investigation-attempt">
+            Private attempt ({{ gameSnapshot.investigation.lastAttempt.actionId }}): {{ gameSnapshot.investigation.lastAttempt.checkKey }} · {{ gameSnapshot.investigation.lastAttempt.successLevel }} · {{ gameSnapshot.investigation.lastAttempt.passed ? 'SUCCEEDED' : 'FAILED' }} · roll {{ gameSnapshot.investigation.lastAttempt.roll }}
+          </p>
+          <ul v-if="gameSnapshot.investigation.discoveredClues.length > 0" class="clue-list" data-testid="investigation-clues">
+            <li v-for="clue in gameSnapshot.investigation.discoveredClues" :key="clue.clueId" :data-testid="`investigation-clue-${clue.clueId}`">
+              <strong>{{ clue.title }}</strong>: {{ clue.text }}
+            </li>
+          </ul>
+          <p v-else class="muted-copy" data-testid="investigation-no-clues">No private clues discovered yet.</p>
+        </section>
         <section v-if="gameSnapshot.combat" class="combat-status" data-testid="combat-status">
           <p class="card-kicker">COMBAT {{ gameSnapshot.combat.active ? 'ACTIVE' : 'INACTIVE' }}</p>
           <p v-if="!gameSnapshot.combat.active" data-testid="combat-outcome">{{ combatOutcomeLabel(gameSnapshot.combat.endReason) }}</p>

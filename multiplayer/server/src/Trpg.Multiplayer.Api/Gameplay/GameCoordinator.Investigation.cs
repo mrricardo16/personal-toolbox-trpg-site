@@ -1,0 +1,160 @@
+namespace Trpg.Multiplayer.Api.Gameplay;
+
+public sealed partial class GameCoordinator : IInternalInvestigationCoordinator
+{
+    Task<InvestigationSearchResult> IInternalInvestigationCoordinator.SearchAsync(InvestigationSearchCommand command) =>
+        SearchInvestigationAsync(command);
+
+    internal async Task<InvestigationSearchResult> SearchInvestigationAsync(InvestigationSearchCommand command)
+    {
+        return await WithRoomLockAsync(command.RoomId, () => SearchInvestigationCore(command));
+    }
+
+    private InvestigationSearchResult SearchInvestigationCore(InvestigationSearchCommand command)
+    {
+        if (command.ExpectedGameRevision <= 0
+            || command.CharacterId == Guid.Empty
+            || string.IsNullOrWhiteSpace(command.ActionId))
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.InvalidIntent);
+        }
+
+        var access = TryGetMember(command.RoomId, command.PlayerId, out var room);
+        if (access is not null)
+        {
+            return InvestigationSearchResult.Failure(access.Value switch
+            {
+                GameErrorCode.RoomNotFound => InvestigationSearchErrorCode.RoomNotFound,
+                GameErrorCode.RoomClosed => InvestigationSearchErrorCode.RoomClosed,
+                _ => InvestigationSearchErrorCode.NotMember
+            });
+        }
+
+        if (!stateStore.TryGet(command.RoomId, out var state) || state is null)
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.GameNotFound);
+        }
+
+        var character = state.Characters.SingleOrDefault(candidate => candidate.CharacterId == command.CharacterId);
+        if (character is null)
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CharacterNotFound);
+        }
+
+        if (character.OwnerPlayerId != command.PlayerId)
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CharacterNotOwned);
+        }
+
+        if (!InvestigationDefinition.TryGetAction(command.ActionId, out var action) || action is null)
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.InvalidIntent);
+        }
+
+        if (investigationFaultedRooms.ContainsKey(command.RoomId))
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.ConsistencyFailure);
+        }
+
+        if (state.Revision != command.ExpectedGameRevision)
+        {
+            return InvestigationSearchResult.Failure(
+                InvestigationSearchErrorCode.StaleGameRevision,
+                state.Revision);
+        }
+
+        if (state.Combat is { Active: true })
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CombatActive);
+        }
+
+        if (!InvestigationDefinition.TryGetEligibleTarget(character, action, out var target))
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CharacterNotEligible);
+        }
+
+        if (state.Investigation.HasAttempted(command.PlayerId))
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.AlreadyAttempted);
+        }
+
+        if (state.Investigation.Attempts.Count >= InvestigationDefinition.MaxAttempts)
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CapacityReached);
+        }
+
+        // Retain the fault marker until the exact commit is known to have succeeded.
+        investigationFaultedRooms.TryAdd(command.RoomId, 0);
+        MultiplayerGameState replacement;
+        try
+        {
+            var dice = diceRoller.RollPercentile(action.BonusDice, action.PenaltyDice);
+            var resolution = checkEngine.Resolve(new CheckResolutionInput(
+                target,
+                action.Difficulty,
+                action.BonusDice,
+                action.PenaltyDice,
+                dice.SelectedRoll));
+            var nextRevision = state.Revision + 1;
+            var now = DateTimeOffset.UtcNow;
+            var checkId = Guid.NewGuid();
+            var checkRecord = new GameCheckRecord(
+                checkId,
+                command.PlayerId,
+                character.CharacterId,
+                action.CheckKey,
+                resolution.Target,
+                resolution.Roll,
+                resolution.SuccessLevel,
+                resolution.Passed,
+                nextRevision,
+                now);
+            var discoveredClue = resolution.Passed
+                ? new DiscoveredClueRecord(
+                    action.ClueId,
+                    action.ClueTitle,
+                    action.ClueText,
+                    checkId,
+                    nextRevision,
+                    now)
+                : null;
+            var attempt = new InvestigationAttemptRecord(
+                command.PlayerId,
+                character.CharacterId,
+                action.ActionId,
+                checkRecord,
+                nextRevision,
+                discoveredClue,
+                now);
+            var nextInvestigation = state.Investigation.WithAttempt(attempt);
+            replacement = new MultiplayerGameState(
+                state.RoomId,
+                nextRevision,
+                state.Status,
+                state.CreatedAt,
+                state.Characters,
+                state.LastCheck,
+                state.Combat,
+                nextInvestigation);
+            if (!stateStore.TryReplace(state, replacement))
+            {
+                throw new InvestigationCommitInvariantException(
+                    "Investigation failed to commit after RNG; further investigation is blocked for this game.");
+            }
+        }
+        catch (InvestigationCommitInvariantException)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            throw new InvestigationCommitInvariantException(
+                "Investigation commit outcome is uncertain; further investigation is blocked for this game.", exception);
+        }
+
+        investigationFaultedRooms.TryRemove(command.RoomId, out _);
+
+        return InvestigationSearchResult.Success(
+            GameProjection.Build(replacement, command.PlayerId, room!.HostPlayerId == command.PlayerId));
+    }
+}

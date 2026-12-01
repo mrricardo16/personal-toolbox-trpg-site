@@ -216,6 +216,34 @@ public sealed record CombatSnapshot(
     Guid? CombatId = null,
     string? EndReason = null);
 
+public sealed record InvestigationActionSnapshot(
+    string ActionId,
+    string Label,
+    Guid CharacterId);
+
+public sealed record InvestigationAttemptResultSnapshot(
+    string ActionId,
+    Guid CheckId,
+    Guid CharacterId,
+    string CheckKey,
+    int Target,
+    int Roll,
+    string SuccessLevel,
+    bool Passed,
+    long GameRevision);
+
+public sealed record InvestigationClueSnapshot(
+    string ClueId,
+    string Title,
+    string Text,
+    Guid SourceCheckId);
+
+public sealed record InvestigationSnapshot(
+    string SceneId,
+    IReadOnlyList<InvestigationActionSnapshot> AvailableActions,
+    InvestigationAttemptResultSnapshot? LastAttempt,
+    IReadOnlyList<InvestigationClueSnapshot> DiscoveredClues);
+
 public sealed record ApplyDamageCommand(
     Guid RoomId,
     Guid CharacterId,
