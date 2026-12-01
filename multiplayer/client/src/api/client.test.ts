@@ -283,9 +283,44 @@ describe('RoomsApi', () => {
     });
   });
 
+  it('posts only the three strict investigation travel fields and keeps bearer token out of URL and body', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ revision: 3 }), { status: 200 }));
+    const api = new RoomsApi(new ApiClient(fetcher));
+
+    await api.travelInvestigation('room-1', 'member-token', {
+      expectedGameRevision: 2,
+      characterId: 'char-1',
+      exitId: 'to-loading-bay',
+      ...({
+        playerId: 'spoofed-player',
+        destinationSceneId: 'loading-bay',
+        sceneId: 'loading-bay',
+        actionId: 'search-desk',
+        roll: 1,
+        clueId: 'crate-marking',
+      } as Record<string, unknown>),
+    });
+
+    expect(fetcher).toHaveBeenCalledWith('/api/rooms/room-1/game/investigation/travel', expect.objectContaining({
+      method: 'POST',
+      headers: expect.objectContaining({ Authorization: 'Bearer member-token' }),
+    }));
+    const [url, init] = fetcher.mock.calls[0];
+    expect(String(url)).not.toContain('member-token');
+    expect(String(init?.body)).not.toContain('member-token');
+    const body = JSON.parse(String(init?.body));
+    expect(Object.keys(body).sort()).toEqual(['characterId', 'exitId', 'expectedGameRevision']);
+    expect(body).toEqual({
+      expectedGameRevision: 2,
+      characterId: 'char-1',
+      exitId: 'to-loading-bay',
+    });
+  });
+
   it.each([
     [409, 'investigation_already_attempted', 'Room unavailable'],
     [409, 'investigation_capacity_reached', 'Room unavailable'],
+    [409, 'investigation_state_conflict', 'Room unavailable'],
     [500, 'investigation_consistency_failure', 'Server unavailable'],
     [503, 'investigation_publication_failed', 'Server unavailable'],
   ] as const)('preserves the allowlisted investigation error %s %s without leaking details', async (status, code, safeCode) => {

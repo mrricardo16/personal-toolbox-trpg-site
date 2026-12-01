@@ -5,9 +5,17 @@ public sealed partial class GameCoordinator : IInternalInvestigationCoordinator
     Task<InvestigationSearchResult> IInternalInvestigationCoordinator.SearchAsync(InvestigationSearchCommand command) =>
         SearchInvestigationAsync(command);
 
+    Task<InvestigationTravelResult> IInternalInvestigationCoordinator.TravelAsync(InvestigationTravelCommand command) =>
+        TravelInvestigationAsync(command);
+
     internal async Task<InvestigationSearchResult> SearchInvestigationAsync(InvestigationSearchCommand command)
     {
         return await WithRoomLockAsync(command.RoomId, () => SearchInvestigationCore(command));
+    }
+
+    internal async Task<InvestigationTravelResult> TravelInvestigationAsync(InvestigationTravelCommand command)
+    {
+        return await WithRoomLockAsync(command.RoomId, () => TravelInvestigationCore(command));
     }
 
     private InvestigationSearchResult SearchInvestigationCore(InvestigationSearchCommand command)
@@ -46,7 +54,7 @@ public sealed partial class GameCoordinator : IInternalInvestigationCoordinator
             return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CharacterNotOwned);
         }
 
-        if (!InvestigationDefinition.TryGetAction(command.ActionId, out var action) || action is null)
+        if (!InvestigationDefinition.TryGetAction(command.ActionId, out _))
         {
             return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.InvalidIntent);
         }
@@ -63,6 +71,12 @@ public sealed partial class GameCoordinator : IInternalInvestigationCoordinator
                 state.Revision);
         }
 
+        if (!InvestigationDefinition.TryGetActionForScene(state.Investigation.SceneId, command.ActionId, out var action)
+            || action is null)
+        {
+            return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.InvalidIntent);
+        }
+
         if (state.Combat is { Active: true })
         {
             return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CombatActive);
@@ -73,12 +87,14 @@ public sealed partial class GameCoordinator : IInternalInvestigationCoordinator
             return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CharacterNotEligible);
         }
 
-        if (state.Investigation.HasAttempted(command.PlayerId))
+        if (state.Investigation.HasAttempted(command.PlayerId, action.ActionId)
+            || state.Investigation.HasAttemptedInScene(command.PlayerId, state.Investigation.SceneId))
         {
             return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.AlreadyAttempted);
         }
 
-        if (state.Investigation.Attempts.Count >= InvestigationDefinition.MaxAttempts)
+        if (state.Investigation.CountAttemptsInScene(state.Investigation.SceneId) >= InvestigationDefinition.MaxAttempts
+            || state.Investigation.Attempts.Count >= InvestigationDefinition.MaxTotalAttempts)
         {
             return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CapacityReached);
         }
@@ -155,6 +171,123 @@ public sealed partial class GameCoordinator : IInternalInvestigationCoordinator
         investigationFaultedRooms.TryRemove(command.RoomId, out _);
 
         return InvestigationSearchResult.Success(
+            GameProjection.Build(replacement, command.PlayerId, room!.HostPlayerId == command.PlayerId));
+    }
+
+    private InvestigationTravelResult TravelInvestigationCore(InvestigationTravelCommand command)
+    {
+        if (command.ExpectedGameRevision <= 0
+            || command.CharacterId == Guid.Empty
+            || string.IsNullOrWhiteSpace(command.ExitId))
+        {
+            return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.InvalidIntent);
+        }
+
+        var access = TryGetMember(command.RoomId, command.PlayerId, out var room);
+        if (access is not null)
+        {
+            return InvestigationTravelResult.Failure(access.Value switch
+            {
+                GameErrorCode.RoomNotFound => InvestigationTravelErrorCode.RoomNotFound,
+                GameErrorCode.RoomClosed => InvestigationTravelErrorCode.RoomClosed,
+                _ => InvestigationTravelErrorCode.NotMember
+            });
+        }
+
+        if (!stateStore.TryGet(command.RoomId, out var state) || state is null)
+        {
+            return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.GameNotFound);
+        }
+
+        var character = state.Characters.SingleOrDefault(candidate => candidate.CharacterId == command.CharacterId);
+        if (character is null)
+        {
+            return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.CharacterNotFound);
+        }
+
+        if (character.OwnerPlayerId != command.PlayerId)
+        {
+            return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.CharacterNotOwned);
+        }
+
+        if (!InvestigationDefinition.TryGetExit(command.ExitId, out _))
+        {
+            return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.InvalidIntent);
+        }
+
+        if (state.Revision != command.ExpectedGameRevision)
+        {
+            return InvestigationTravelResult.Failure(
+                InvestigationTravelErrorCode.StaleGameRevision,
+                state.Revision);
+        }
+
+        if (!InvestigationDefinition.TryGetExitForScene(state.Investigation.SceneId, command.ExitId, out var exit)
+            || exit is null)
+        {
+            return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.InvalidIntent);
+        }
+
+        if (state.Combat is { Active: true })
+        {
+            return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.CombatActive);
+        }
+
+        if (!InvestigationDefinition.IsCharacterHealthyForInvestigation(character))
+        {
+            return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.CharacterNotEligible);
+        }
+
+        var nextInvestigation = state.Investigation.WithScene(exit.DestinationSceneId);
+        var replacement = new MultiplayerGameState(
+            state.RoomId,
+            state.Revision + 1,
+            state.Status,
+            state.CreatedAt,
+            state.Characters,
+            state.LastCheck,
+            state.Combat,
+            nextInvestigation);
+
+        bool replaced;
+        try
+        {
+            replaced = stateStore.TryReplace(state, replacement);
+        }
+        catch (Exception exception)
+        {
+            throw new InvestigationCommitInvariantException(
+                "Investigation travel commit outcome is uncertain.",
+                exception);
+        }
+
+        if (!replaced)
+        {
+            try
+            {
+                if (stateStore.TryGet(command.RoomId, out var actualState) && actualState is not null)
+                {
+                    return actualState.Revision != command.ExpectedGameRevision
+                        ? InvestigationTravelResult.Failure(
+                            InvestigationTravelErrorCode.StaleGameRevision,
+                            actualState.Revision)
+                        : InvestigationTravelResult.Failure(
+                            InvestigationTravelErrorCode.StateConflict,
+                            actualState.Revision);
+                }
+            }
+            catch (Exception exception)
+            {
+                throw new InvestigationCommitInvariantException(
+                    "Investigation travel conflict state could not be confirmed.",
+                    exception);
+            }
+
+            throw new InvestigationCommitInvariantException(
+                "Investigation travel failed to commit and actual state could not be confirmed.");
+        }
+
+        return InvestigationTravelResult.Success(
             GameProjection.Build(replacement, command.PlayerId, room!.HostPlayerId == command.PlayerId));
     }
 }

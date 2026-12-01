@@ -69,13 +69,21 @@ public static class GameProjection
             return null;
         }
 
-        var hasAttempt = state.Investigation.AttemptsByPlayer.TryGetValue(viewerPlayerId, out var viewerAttempt);
+        if (!InvestigationDefinition.TryGetScene(state.Investigation.SceneId, out var currentScene)
+            || currentScene is null)
+        {
+            return null;
+        }
+
+        var hasAttemptedCurrentScene = state.Investigation.HasAttemptedInScene(viewerPlayerId, currentScene.SceneId)
+            || state.Investigation.HasAttempted(viewerPlayerId, currentScene.Action.ActionId);
         IReadOnlyList<InvestigationActionSnapshot> availableActions;
         if (state.Combat is not { Active: true }
-            && !hasAttempt
-            && state.Investigation.Attempts.Count < InvestigationDefinition.MaxAttempts)
+            && !hasAttemptedCurrentScene
+            && state.Investigation.CountAttemptsInScene(currentScene.SceneId) < InvestigationDefinition.MaxAttempts
+            && state.Investigation.Attempts.Count < InvestigationDefinition.MaxTotalAttempts)
         {
-            var action = InvestigationDefinition.SearchDesk;
+            var action = currentScene.Action;
             availableActions = Array.AsReadOnly(
                 ownedCharacters
                     .Where(character => InvestigationDefinition.TryGetEligibleTarget(character, action, out _))
@@ -90,32 +98,62 @@ public static class GameProjection
             availableActions = Array.Empty<InvestigationActionSnapshot>();
         }
 
-        var lastAttempt = hasAttempt && viewerAttempt is not null
+        IReadOnlyList<InvestigationExitSnapshot> availableExits;
+        if (state.Combat is not { Active: true } && currentScene.Exits.Count > 0)
+        {
+            availableExits = Array.AsReadOnly(
+                currentScene.Exits
+                    .SelectMany(exit => ownedCharacters
+                        .Where(InvestigationDefinition.IsCharacterHealthyForInvestigation)
+                        .Select(character => new InvestigationExitSnapshot(
+                            exit.ExitId,
+                            exit.Label,
+                            character.CharacterId,
+                            exit.DestinationSceneId)))
+                    .ToArray());
+        }
+        else
+        {
+            availableExits = Array.Empty<InvestigationExitSnapshot>();
+        }
+
+        var viewerAttempts = state.Investigation.GetAttemptsForPlayer(viewerPlayerId);
+        var latestAttempt = viewerAttempts.Count > 0 ? viewerAttempts[^1] : null;
+        var lastAttempt = latestAttempt is not null
             ? new InvestigationAttemptResultSnapshot(
-                viewerAttempt.ActionId,
-                viewerAttempt.Check.CheckId,
-                viewerAttempt.CharacterId,
-                viewerAttempt.Check.CheckKey,
-                viewerAttempt.Check.Target,
-                viewerAttempt.Check.Roll,
-                viewerAttempt.Check.SuccessLevel,
-                viewerAttempt.Check.Passed,
-                viewerAttempt.GameRevision)
+                latestAttempt.ActionId,
+                latestAttempt.Check.CheckId,
+                latestAttempt.CharacterId,
+                latestAttempt.Check.CheckKey,
+                latestAttempt.Check.Target,
+                latestAttempt.Check.Roll,
+                latestAttempt.Check.SuccessLevel,
+                latestAttempt.Check.Passed,
+                latestAttempt.GameRevision)
             : null;
 
-        IReadOnlyList<InvestigationClueSnapshot> discoveredClues = hasAttempt && viewerAttempt?.DiscoveredClue is { } clue
-            ? Array.AsReadOnly([new InvestigationClueSnapshot(
-                clue.ClueId,
-                clue.Title,
-                clue.Text,
-                clue.SourceCheckId)])
+        var discoveredClueArray = viewerAttempts
+            .Where(attempt => attempt.DiscoveredClue is not null)
+            .Select(attempt =>
+            {
+                var clue = attempt.DiscoveredClue!;
+                return new InvestigationClueSnapshot(
+                    clue.ClueId,
+                    clue.Title,
+                    clue.Text,
+                    clue.SourceCheckId);
+            })
+            .ToArray();
+        IReadOnlyList<InvestigationClueSnapshot> discoveredClues = discoveredClueArray.Length > 0
+            ? Array.AsReadOnly(discoveredClueArray)
             : Array.Empty<InvestigationClueSnapshot>();
 
         return new InvestigationSnapshot(
             state.Investigation.SceneId,
             availableActions,
             lastAttempt,
-            discoveredClues);
+            discoveredClues,
+            availableExits);
     }
 
     private static bool IsHostObserver(CombatSession? session, Guid viewerPlayerId, bool isHost) =>

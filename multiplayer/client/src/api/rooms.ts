@@ -18,6 +18,7 @@ import type {
   SearchInvestigationRequest,
   SetReadyRequest,
   StartCombatRequest,
+  TravelInvestigationRequest,
   UpdateRoomAiConfigurationRequest,
 } from '../contracts/rooms';
 import { ApiClient } from './client';
@@ -125,6 +126,22 @@ export class RoomsApi {
       actionId: request.actionId,
     };
     return this.client.request(`/api/rooms/${roomId}/game/investigation/search`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  travelInvestigation(roomId: string, token: string, request: TravelInvestigationRequest): Promise<GameSnapshot> {
+    const payload: TravelInvestigationRequest = {
+      expectedGameRevision: request.expectedGameRevision,
+      characterId: request.characterId,
+      exitId: request.exitId,
+    };
+    return this.client.request(`/api/rooms/${roomId}/game/investigation/travel`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,

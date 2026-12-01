@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, toRefs, watch } from 'vue';
-import type { GameSnapshot, InvestigationActionSnapshot, PlayerSnapshot, RoomSnapshot, StartCombatRequest } from '../contracts/rooms';
+import type { GameSnapshot, InvestigationActionSnapshot, InvestigationExitSnapshot, PlayerSnapshot, RoomSnapshot, StartCombatRequest } from '../contracts/rooms';
 import type { RoomConnectionStatus } from '../realtime/roomConnection';
 import { RoomsApi } from '../api/rooms';
 import HostAiConfigPanel from './HostAiConfigPanel.vue';
@@ -234,6 +234,48 @@ async function searchInvestigation(
   }
 }
 
+async function travelInvestigation(
+  props: { room: RoomSnapshot; api: RoomsApi; token: string },
+  snapshot: GameSnapshot,
+  exit: InvestigationExitSnapshot,
+): Promise<void> {
+  gameBusy.value = true;
+  gameError.value = '';
+  try {
+    emit('gameSnapshot', await props.api.travelInvestigation(props.room.roomId, props.token, {
+      expectedGameRevision: snapshot.revision,
+      characterId: exit.characterId,
+      exitId: exit.exitId,
+    }));
+  } catch (error) {
+    const shouldRefresh =
+      (error instanceof ApiRequestError && (
+        (error.status === 409 && error.serverCode === 'stale_game_revision')
+        || (error.status === 409 && error.serverCode === 'investigation_state_conflict')
+        || error.status === 0
+        || error.status >= 500
+      ))
+      || !(error instanceof ApiRequestError);
+    if (shouldRefresh) {
+      try {
+        emit('gameSnapshot', await props.api.getGame(props.room.roomId, props.token));
+        gameError.value = error instanceof ApiRequestError && (
+          error.serverCode === 'stale_game_revision'
+          || error.serverCode === 'investigation_state_conflict'
+        )
+          ? 'Game changed; review the current state and choose again.'
+          : 'Scene transition could not be confirmed; refreshed the current game state.';
+      } catch (refreshError) {
+        gameError.value = safeApiMessage(refreshError);
+      }
+    } else {
+      gameError.value = safeApiMessage(error);
+    }
+  } finally {
+    gameBusy.value = false;
+  }
+}
+
 async function submitCombatIntent(
   props: { room: RoomSnapshot; api: RoomsApi; token: string },
   submit: () => Promise<GameSnapshot>,
@@ -396,6 +438,19 @@ function respondToCombat(props: { room: RoomSnapshot; api: RoomsApi; token: stri
               @click="searchInvestigation({ room, api, token }, gameSnapshot, action)"
             >
               {{ action.label }} <span>→</span>
+            </button>
+          </div>
+          <div v-if="(gameSnapshot.investigation.availableExits?.length ?? 0) > 0" class="investigation-exits" data-testid="investigation-exits">
+            <button
+              v-for="exit in gameSnapshot.investigation.availableExits"
+              :key="`${exit.characterId}:${exit.exitId}`"
+              class="secondary-button"
+              :data-testid="`investigation-exit-${exit.exitId}`"
+              :disabled="gameBusy"
+              type="button"
+              @click="travelInvestigation({ room, api, token }, gameSnapshot, exit)"
+            >
+              {{ exit.label }} <span>→</span>
             </button>
           </div>
           <p v-if="gameSnapshot.investigation.lastAttempt" class="investigation-attempt" data-testid="investigation-attempt">

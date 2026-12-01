@@ -6,6 +6,7 @@ export type StructuredServerCode =
   | 'combat_consistency_failure'
   | 'investigation_already_attempted'
   | 'investigation_capacity_reached'
+  | 'investigation_state_conflict'
   | 'investigation_consistency_failure'
   | 'investigation_publication_failed';
 
@@ -15,6 +16,7 @@ function isStructuredServerCode(value: unknown): value is StructuredServerCode {
     || value === 'combat_consistency_failure'
     || value === 'investigation_already_attempted'
     || value === 'investigation_capacity_reached'
+    || value === 'investigation_state_conflict'
     || value === 'investigation_consistency_failure'
     || value === 'investigation_publication_failed';
 }

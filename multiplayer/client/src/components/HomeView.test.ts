@@ -1060,4 +1060,211 @@ describe('lobby views', () => {
     expect(wrapper.emitted('gameSnapshot')?.[0]).toEqual([refreshed]);
     expect(wrapper.text()).toContain(expectedMessage);
   });
+
+  it('renders projected exit button, submits exact three travel fields, hides old exit/action, and retains previous clues across scenes', async () => {
+    const firstClue = {
+      clueId: 'shipping-note',
+      title: 'Shipping Note',
+      text: 'A shipment note points to a late-night delivery.',
+      sourceCheckId: 'check-1',
+    };
+    const secondClue = {
+      clueId: 'crate-marking',
+      title: 'Crate Marking',
+      text: 'A crate bears a chalk mark identifying the next shipment.',
+      sourceCheckId: 'check-2',
+    };
+    const baseCharacter = {
+      characterId: 'member-char',
+      ownerPlayerId: 'member',
+      name: 'Member Investigator',
+      checkValues: { spotHidden: 60 },
+      health: { currentHp: 12, maxHp: 12, majorWound: false, unconscious: false, dying: false, dead: false, stabilized: false },
+    };
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [
+        { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+        { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+      ],
+      aiConfiguration: null,
+    };
+    const officeWithClue: GameSnapshot = {
+      roomId: 'room-1',
+      revision: 2,
+      status: 'Active',
+      createdAt: '2026-12-01T00:00:00Z',
+      characters: [baseCharacter],
+      lastCheck: null,
+      combat: null,
+      investigation: {
+        sceneId: 'warehouse-office',
+        availableActions: [],
+        availableExits: [
+          { exitId: 'to-loading-bay', label: 'Move to Loading Bay', characterId: 'member-char', destinationSceneId: 'loading-bay' },
+        ],
+        lastAttempt: {
+          actionId: 'search-desk',
+          checkId: 'check-1',
+          characterId: 'member-char',
+          checkKey: 'spotHidden',
+          target: 60,
+          roll: 20,
+          successLevel: 'hard',
+          passed: true,
+          gameRevision: 2,
+        },
+        discoveredClues: [firstClue],
+      },
+    };
+    const movedSnapshot: GameSnapshot = {
+      ...officeWithClue,
+      revision: 3,
+      investigation: {
+        sceneId: 'loading-bay',
+        availableActions: [
+          { actionId: 'search-crates', label: 'Search the crates', characterId: 'member-char' },
+        ],
+        availableExits: [],
+        lastAttempt: officeWithClue.investigation!.lastAttempt,
+        discoveredClues: [firstClue],
+      },
+    };
+    const bothCluesSnapshot: GameSnapshot = {
+      ...movedSnapshot,
+      revision: 4,
+      investigation: {
+        sceneId: 'loading-bay',
+        availableActions: [],
+        availableExits: [],
+        lastAttempt: {
+          actionId: 'search-crates',
+          checkId: 'check-2',
+          characterId: 'member-char',
+          checkKey: 'spotHidden',
+          target: 60,
+          roll: 15,
+          successLevel: 'hard',
+          passed: true,
+          gameRevision: 4,
+        },
+        discoveredClues: [firstClue, secondClue],
+      },
+    };
+    const api = {
+      travelInvestigation: vi.fn().mockResolvedValueOnce(movedSnapshot),
+      searchInvestigation: vi.fn().mockResolvedValueOnce(bothCluesSnapshot),
+      getGame: vi.fn(),
+    } as unknown as RoomsApi;
+
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'member', gameSnapshot: officeWithClue, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room },
+    });
+
+    expect(wrapper.get('[data-testid="investigation-exit-to-loading-bay"]').text()).toContain('Move to Loading Bay');
+    await wrapper.get('[data-testid="investigation-exit-to-loading-bay"]').trigger('click');
+    await flushPromises();
+
+    expect(api.travelInvestigation).toHaveBeenCalledTimes(1);
+    expect(api.travelInvestigation).toHaveBeenCalledWith('room-1', 'member-token', {
+      expectedGameRevision: 2,
+      characterId: 'member-char',
+      exitId: 'to-loading-bay',
+    });
+    expect(wrapper.emitted('gameSnapshot')?.[0]).toEqual([movedSnapshot]);
+
+    await wrapper.setProps({ gameSnapshot: movedSnapshot });
+    expect(wrapper.get('[data-testid="investigation-panel"]').text()).toContain('loading-bay');
+    expect(wrapper.find('[data-testid="investigation-exit-to-loading-bay"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="investigation-action-search-desk"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="investigation-action-search-crates"]').text()).toContain('Search the crates');
+    expect(wrapper.get('[data-testid="investigation-clue-shipping-note"]').text()).toContain('A shipment note points to a late-night delivery.');
+
+    await wrapper.get('[data-testid="investigation-action-search-crates"]').trigger('click');
+    await flushPromises();
+    expect(api.searchInvestigation).toHaveBeenCalledTimes(1);
+    await wrapper.setProps({ gameSnapshot: bothCluesSnapshot });
+    expect(wrapper.get('[data-testid="investigation-clue-shipping-note"]').text()).toContain('Shipping Note');
+    expect(wrapper.get('[data-testid="investigation-clue-crate-marking"]').text()).toContain('A crate bears a chalk mark identifying the next shipment.');
+
+    const clientSource = readClientProductionSource(resolve(process.cwd(), 'src'));
+    expect(clientSource).not.toContain('warehouse-office');
+    expect(clientSource).not.toContain('loading-bay');
+    expect(clientSource).not.toContain('to-loading-bay');
+    expect(clientSource).not.toContain('search-crates');
+    expect(clientSource).not.toContain('crate-marking');
+    expect(clientSource).not.toContain('chalk mark');
+  });
+
+  it.each([
+    ['stale conflict', new ApiRequestError(409, 'Room unavailable', 'stale_game_revision', 3), 'Game changed; review the current state and choose again.'],
+    ['state conflict', new ApiRequestError(409, 'Room unavailable', 'investigation_state_conflict', 2), 'Game changed; review the current state and choose again.'],
+    ['503 publication failure', new ApiRequestError(503, 'Server unavailable', 'investigation_publication_failed'), 'Scene transition could not be confirmed; refreshed the current game state.'],
+    ['500 consistency failure', new ApiRequestError(500, 'Server unavailable', 'investigation_consistency_failure'), 'Scene transition could not be confirmed; refreshed the current game state.'],
+    ['transport failure', new ApiRequestError(0, 'Network error'), 'Scene transition could not be confirmed; refreshed the current game state.'],
+  ])('refreshes once via GET without auto-retrying investigation travel on %s', async (_label, failure, expectedMessage) => {
+    const refreshed: GameSnapshot = {
+      roomId: 'room-1',
+      revision: 3,
+      status: 'Active',
+      createdAt: '2026-12-01T00:00:00Z',
+      characters: [
+        {
+          characterId: 'member-char',
+          ownerPlayerId: 'member',
+          name: 'Member Investigator',
+          checkValues: { spotHidden: 60 },
+          health: { currentHp: 12, maxHp: 12, majorWound: false, unconscious: false, dying: false, dead: false, stabilized: false },
+        },
+      ],
+      combat: null,
+      investigation: {
+        sceneId: 'loading-bay',
+        availableActions: [
+          { actionId: 'search-crates', label: 'Search the crates', characterId: 'member-char' },
+        ],
+        availableExits: [],
+        lastAttempt: null,
+        discoveredClues: [],
+      },
+    };
+    const api = {
+      travelInvestigation: vi.fn().mockRejectedValueOnce(failure),
+      getGame: vi.fn().mockResolvedValueOnce(refreshed),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [
+        { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+        { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+      ],
+      aiConfiguration: null,
+    };
+    const initial: GameSnapshot = {
+      ...refreshed,
+      revision: 2,
+      investigation: {
+        sceneId: 'warehouse-office',
+        availableActions: [],
+        availableExits: [
+          { exitId: 'to-loading-bay', label: 'Move to Loading Bay', characterId: 'member-char', destinationSceneId: 'loading-bay' },
+        ],
+        lastAttempt: null,
+        discoveredClues: [],
+      },
+    };
+
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'member', gameSnapshot: initial, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room },
+    });
+
+    await wrapper.get('[data-testid="investigation-exit-to-loading-bay"]').trigger('click');
+    await flushPromises();
+
+    expect(api.travelInvestigation).toHaveBeenCalledTimes(1);
+    expect(api.getGame).toHaveBeenCalledTimes(1);
+    expect(api.getGame).toHaveBeenCalledWith('room-1', 'member-token');
+    expect(wrapper.emitted('gameSnapshot')?.[0]).toEqual([refreshed]);
+    expect(wrapper.text()).toContain(expectedMessage);
+  });
 });

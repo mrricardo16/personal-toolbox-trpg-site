@@ -238,11 +238,18 @@ public sealed record InvestigationClueSnapshot(
     string Text,
     Guid SourceCheckId);
 
+public sealed record InvestigationExitSnapshot(
+    string ExitId,
+    string Label,
+    Guid CharacterId,
+    string? DestinationSceneId = null);
+
 public sealed record InvestigationSnapshot(
     string SceneId,
     IReadOnlyList<InvestigationActionSnapshot> AvailableActions,
     InvestigationAttemptResultSnapshot? LastAttempt,
-    IReadOnlyList<InvestigationClueSnapshot> DiscoveredClues);
+    IReadOnlyList<InvestigationClueSnapshot> DiscoveredClues,
+    IReadOnlyList<InvestigationExitSnapshot>? AvailableExits = null);
 
 public sealed record ApplyDamageCommand(
     Guid RoomId,

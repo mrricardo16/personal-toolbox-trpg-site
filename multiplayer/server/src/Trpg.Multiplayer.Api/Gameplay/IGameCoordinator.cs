@@ -47,6 +47,8 @@ internal interface IInternalNpcCombatTurnExecutor
 internal interface IInternalInvestigationCoordinator
 {
     Task<InvestigationSearchResult> SearchAsync(InvestigationSearchCommand command);
+
+    Task<InvestigationTravelResult> TravelAsync(InvestigationTravelCommand command);
 }
 
 internal interface ICombatContinuationCoordinator

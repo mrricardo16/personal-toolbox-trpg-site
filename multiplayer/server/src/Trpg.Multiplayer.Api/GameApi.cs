@@ -28,6 +28,7 @@ public static class GameApi
         app.MapGet("/api/rooms/{roomId:guid}/game", GetProjectionAsync);
         app.MapPost("/api/rooms/{roomId:guid}/game/check", ResolveCheckAsync);
         app.MapPost("/api/rooms/{roomId:guid}/game/investigation/search", SearchInvestigationAsync);
+        app.MapPost("/api/rooms/{roomId:guid}/game/investigation/travel", TravelInvestigationAsync);
         app.MapPost("/api/rooms/{roomId:guid}/game/combat/melee-attack", MeleeAttackAsync);
         app.MapPost("/api/rooms/{roomId:guid}/game/combat/respond", RespondAsync);
         app.MapPost("/api/rooms/{roomId:guid}/game/combat/pass", PassCombatAsync);
@@ -61,7 +62,7 @@ public static class GameApi
             return CombatIntentError(StatusCodes.Status400BadRequest, "invalid_intent");
         }
 
-        var request = await ReadBoundedInvestigationRequestAsync(httpRequest);
+        var request = await ReadBoundedInvestigationRequestAsync<SearchInvestigationRequest>(httpRequest);
         if (request is null
             || request.ExpectedGameRevision <= 0
             || request.CharacterId == Guid.Empty
@@ -115,6 +116,95 @@ public static class GameApi
                 loggerFactory.CreateLogger(typeof(GameApi).FullName ?? nameof(GameApi)).LogError(
                     exception,
                     "Investigation search committed but publication failed. RoomId: {RoomId}, Revision: {Revision}",
+                    roomId,
+                    result.Snapshot!.Revision);
+                return CombatIntentError(StatusCodes.Status503ServiceUnavailable, "investigation_publication_failed");
+            }
+
+            return Results.Ok(result.Snapshot);
+        });
+    }
+
+    private static async Task<IResult> TravelInvestigationAsync(
+        Guid roomId,
+        HttpRequest httpRequest,
+        IPlayerSessionStore sessions,
+        IRoomStore rooms,
+        RoomMutationDeliveryGate mutationGate,
+        IInternalInvestigationCoordinator investigation,
+        IGameRealtimeNotifier notifier,
+        ILoggerFactory loggerFactory)
+    {
+        if (!TryGetSession(httpRequest, sessions, out var session))
+        {
+            return CombatIntentError(StatusCodes.Status401Unauthorized, "invalid_session");
+        }
+
+        var access = CheckMemberAccess(roomId, session!, rooms);
+        if (access is not null)
+        {
+            return access;
+        }
+
+        if (!httpRequest.HasJsonContentType())
+        {
+            return CombatIntentError(StatusCodes.Status400BadRequest, "invalid_intent");
+        }
+
+        var request = await ReadBoundedInvestigationRequestAsync<TravelInvestigationRequest>(httpRequest);
+        if (request is null
+            || request.ExpectedGameRevision <= 0
+            || request.CharacterId == Guid.Empty
+            || string.IsNullOrWhiteSpace(request.ExitId)
+            || request.ExitId.Length > 80
+            || request.ExitId != request.ExitId.Trim())
+        {
+            return CombatIntentError(StatusCodes.Status400BadRequest, "invalid_intent");
+        }
+
+        return await mutationGate.RunAsync(roomId, async () =>
+        {
+            var rechecked = TryGetSession(httpRequest, sessions, out var currentSession)
+                ? CheckMemberAccess(roomId, currentSession!, rooms)
+                : CombatIntentError(StatusCodes.Status401Unauthorized, "invalid_session");
+            if (rechecked is not null)
+            {
+                return rechecked;
+            }
+
+            InvestigationTravelResult result;
+            try
+            {
+                result = await investigation.TravelAsync(new InvestigationTravelCommand(
+                    roomId,
+                    currentSession!.PlayerId,
+                    request.ExpectedGameRevision,
+                    request.CharacterId,
+                    request.ExitId));
+            }
+            catch (InvestigationCommitInvariantException exception)
+            {
+                loggerFactory.CreateLogger(typeof(GameApi).FullName ?? nameof(GameApi)).LogError(
+                    exception,
+                    "Investigation travel commit invariant failure. RoomId: {RoomId}",
+                    roomId);
+                return CombatIntentError(StatusCodes.Status500InternalServerError, "investigation_consistency_failure");
+            }
+
+            if (!result.IsSuccess)
+            {
+                return ToInvestigationTravelError(result.Error!.Value, result.CurrentGameRevision, roomId, loggerFactory);
+            }
+
+            try
+            {
+                await notifier.PublishGameSnapshotAsync(roomId);
+            }
+            catch (Exception exception)
+            {
+                loggerFactory.CreateLogger(typeof(GameApi).FullName ?? nameof(GameApi)).LogError(
+                    exception,
+                    "Investigation travel committed but publication failed. RoomId: {RoomId}, Revision: {Revision}",
                     roomId,
                     result.Snapshot!.Revision);
                 return CombatIntentError(StatusCodes.Status503ServiceUnavailable, "investigation_publication_failed");
@@ -180,7 +270,43 @@ public static class GameApi
         };
     }
 
-    private static async Task<SearchInvestigationRequest?> ReadBoundedInvestigationRequestAsync(HttpRequest request)
+    private static IResult ToInvestigationTravelError(
+        InvestigationTravelErrorCode error,
+        long? currentGameRevision,
+        Guid roomId,
+        ILoggerFactory loggerFactory)
+    {
+        if (error == InvestigationTravelErrorCode.ConsistencyFailure)
+        {
+            loggerFactory.CreateLogger(typeof(GameApi).FullName ?? nameof(GameApi)).LogError(
+                "Investigation coordinator reported a travel consistency failure. RoomId: {RoomId}",
+                roomId);
+            return CombatIntentError(StatusCodes.Status500InternalServerError, "investigation_consistency_failure");
+        }
+
+        return error switch
+        {
+            InvestigationTravelErrorCode.InvalidIntent => CombatIntentError(StatusCodes.Status400BadRequest, "invalid_intent"),
+            InvestigationTravelErrorCode.RoomNotFound => CombatIntentError(StatusCodes.Status404NotFound, "room_not_found"),
+            InvestigationTravelErrorCode.RoomClosed => CombatIntentError(StatusCodes.Status401Unauthorized, "invalid_session"),
+            InvestigationTravelErrorCode.NotMember => CombatIntentError(StatusCodes.Status403Forbidden, "not_member"),
+            InvestigationTravelErrorCode.GameNotFound => CombatIntentError(StatusCodes.Status404NotFound, "game_not_found"),
+            InvestigationTravelErrorCode.CharacterNotFound => CombatIntentError(StatusCodes.Status404NotFound, "character_not_found"),
+            InvestigationTravelErrorCode.CharacterNotOwned => CombatIntentError(StatusCodes.Status403Forbidden, "character_not_owned"),
+            InvestigationTravelErrorCode.StaleGameRevision => Results.Json(
+                new CombatIntentErrorResponse("stale_game_revision", currentGameRevision),
+                statusCode: StatusCodes.Status409Conflict),
+            InvestigationTravelErrorCode.CombatActive => CombatIntentError(StatusCodes.Status409Conflict, "combat_active"),
+            InvestigationTravelErrorCode.CharacterNotEligible => CombatIntentError(StatusCodes.Status409Conflict, "character_not_eligible"),
+            InvestigationTravelErrorCode.StateConflict => Results.Json(
+                new CombatIntentErrorResponse("investigation_state_conflict", currentGameRevision),
+                statusCode: StatusCodes.Status409Conflict),
+            _ => CombatIntentError(StatusCodes.Status500InternalServerError, "investigation_consistency_failure")
+        };
+    }
+
+    private static async Task<TRequest?> ReadBoundedInvestigationRequestAsync<TRequest>(HttpRequest request)
+        where TRequest : class
     {
         if (request.ContentLength is > MaxInvestigationRequestBytes)
         {
@@ -208,10 +334,11 @@ public static class GameApi
             return null;
         }
 
-        return ParseInvestigationRequest(body.GetBuffer().AsSpan(0, (int)body.Length));
+        return ParseInvestigationRequest<TRequest>(body.GetBuffer().AsSpan(0, (int)body.Length));
     }
 
-    private static SearchInvestigationRequest? ParseInvestigationRequest(ReadOnlySpan<byte> span)
+    private static TRequest? ParseInvestigationRequest<TRequest>(ReadOnlySpan<byte> span)
+        where TRequest : class
     {
         try
         {
@@ -220,7 +347,7 @@ public static class GameApi
                 return null;
             }
 
-            return JsonSerializer.Deserialize<SearchInvestigationRequest>(span, InvestigationRequestJsonOptions);
+            return JsonSerializer.Deserialize<TRequest>(span, InvestigationRequestJsonOptions);
         }
         catch (JsonException)
         {
@@ -956,6 +1083,11 @@ public sealed record SearchInvestigationRequest(
     long ExpectedGameRevision,
     Guid CharacterId,
     string? ActionId);
+
+public sealed record TravelInvestigationRequest(
+    long ExpectedGameRevision,
+    Guid CharacterId,
+    string? ExitId);
 
 public sealed record CombatIntentErrorResponse(
     string Code,

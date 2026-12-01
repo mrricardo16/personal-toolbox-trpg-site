@@ -197,6 +197,249 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     }
 
     [Fact]
+    public async Task Investigation_CrossSceneTravelAndSecondSearch_ParityAcrossHttpLiveSignalRGetAndReconnectWithNoCheckResolvedOrExtraDice()
+    {
+        using var app = CreateDeterministicFactory([20, 15], []);
+        var room = await CreateRoomAsync("Host", 4, app);
+        var memberA = await JoinRoomAsync(room.InviteCode, "MemberA", app);
+        var memberB = await JoinRoomAsync(room.InviteCode, "MemberB", app);
+        var stats = new Dictionary<string, int>
+        {
+            ["spotHidden"] = 60,
+            ["dex"] = 60,
+            ["fighting_brawl"] = 50,
+            ["dodge"] = 30,
+            ["str"] = 55,
+            ["siz"] = 55
+        };
+        using var initResponse = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/initialize",
+            room.PlayerSessionToken,
+            new
+            {
+                characters = new[]
+                {
+                    new { playerId = memberA.PlayerId, name = "Investigator A", checkValues = stats, health = new { currentHp = 12, maxHp = 12, con = 60 } },
+                    new { playerId = memberB.PlayerId, name = "Investigator B", checkValues = stats, health = new { currentHp = 12, maxHp = 12, con = 60 } }
+                }
+            },
+            app);
+        Assert.Equal(HttpStatusCode.Created, initResponse.StatusCode);
+        var initialized = Assert.IsType<GameSnapshot>(await initResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+        var charAId = initialized.Characters.Single(character => character.OwnerPlayerId == memberA.PlayerId).CharacterId;
+        var charBId = initialized.Characters.Single(character => character.OwnerPlayerId == memberB.PlayerId).CharacterId;
+
+        var checkResolvedEvents = new ConcurrentQueue<CheckResolvedEvent>();
+        var ownerByRev = new ConcurrentDictionary<long, TaskCompletionSource<GameSnapshot>>();
+        var memberBByRev = new ConcurrentDictionary<long, TaskCompletionSource<GameSnapshot>>();
+        var hostByRev = new ConcurrentDictionary<long, TaskCompletionSource<GameSnapshot>>();
+
+        TaskCompletionSource<GameSnapshot> Waiter(ConcurrentDictionary<long, TaskCompletionSource<GameSnapshot>> map, long revision) =>
+            map.GetOrAdd(revision, _ => NewCompletion<GameSnapshot>());
+
+        HubConnection BuildTrackedConnection(ConcurrentDictionary<long, TaskCompletionSource<GameSnapshot>> map)
+        {
+            var connection = new HubConnectionBuilder()
+                .WithUrl(new Uri(app.Server.BaseAddress, "/hubs/room"), options =>
+                {
+                    options.Transports = HttpTransportType.LongPolling;
+                    options.HttpMessageHandlerFactory = _ => app.Server.CreateHandler();
+                })
+                .Build();
+            connections.Add(connection);
+            connection.On<GameSnapshot>("GameSnapshot", snapshot =>
+            {
+                Waiter(map, snapshot.Revision).TrySetResult(snapshot);
+            });
+            connection.On<CheckResolvedEvent>("CheckResolved", evt => checkResolvedEvents.Enqueue(evt));
+            return connection;
+        }
+
+        var ownerConn = BuildTrackedConnection(ownerByRev);
+        var memberBConn = BuildTrackedConnection(memberBByRev);
+        var hostConn = BuildTrackedConnection(hostByRev);
+
+        await ownerConn.StartAsync();
+        await ownerConn.InvokeAsync<RoomSnapshot>("AttachSession", memberA.PlayerSessionToken);
+        await memberBConn.StartAsync();
+        await memberBConn.InvokeAsync<RoomSnapshot>("AttachSession", memberB.PlayerSessionToken);
+        await hostConn.StartAsync();
+        await hostConn.InvokeAsync<RoomSnapshot>("AttachSession", room.PlayerSessionToken);
+
+        var webOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var tracker = app.Services.GetRequiredService<CommitTrackingGameRealtimeNotifier>();
+        var dice = (SequenceDiceRoller)app.Services.GetRequiredService<IDiceRoller>();
+
+        async Task<GameSnapshot> GetSnapshotAsync(string token)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"/api/rooms/{room.RoomId}/game");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var res = await app.CreateClient().SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+            return Assert.IsType<GameSnapshot>(await res.Content.ReadFromJsonAsync<GameSnapshot>());
+        }
+
+        async Task<GameSnapshot> ReattachSnapshotAsync(string token, long expectedRevision)
+        {
+            var tcs = NewCompletion<GameSnapshot>();
+            var conn = new HubConnectionBuilder()
+                .WithUrl(new Uri(app.Server.BaseAddress, "/hubs/room"), options =>
+                {
+                    options.Transports = HttpTransportType.LongPolling;
+                    options.HttpMessageHandlerFactory = _ => app.Server.CreateHandler();
+                })
+                .Build();
+            connections.Add(conn);
+            conn.On<GameSnapshot>("GameSnapshot", snapshot =>
+            {
+                if (snapshot.Revision == expectedRevision)
+                {
+                    tcs.TrySetResult(snapshot);
+                }
+            });
+            conn.On<CheckResolvedEvent>("CheckResolved", evt => checkResolvedEvents.Enqueue(evt));
+            await conn.StartAsync();
+            await conn.InvokeAsync<RoomSnapshot>("AttachSession", token);
+            return await tcs.Task.WaitAsync(EventTimeout);
+        }
+
+        // Step 1: MemberA searches warehouse-office (rev 1 -> 2, 1 roll).
+        using var search1Response = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/investigation/search",
+            memberA.PlayerSessionToken,
+            new { expectedGameRevision = 1, characterId = charAId, actionId = "search-desk" },
+            app);
+        Assert.Equal(HttpStatusCode.OK, search1Response.StatusCode);
+        var httpOwnerRev2 = Assert.IsType<GameSnapshot>(await search1Response.Content.ReadFromJsonAsync<GameSnapshot>());
+        var clue1 = Assert.Single(httpOwnerRev2.Investigation!.DiscoveredClues);
+        var check1Id = httpOwnerRev2.Investigation.LastAttempt!.CheckId;
+        Assert.Equal(1, dice.PercentileCalls);
+
+        await Waiter(ownerByRev, 2).Task.WaitAsync(EventTimeout);
+        await Waiter(memberBByRev, 2).Task.WaitAsync(EventTimeout);
+        await Waiter(hostByRev, 2).Task.WaitAsync(EventTimeout);
+
+        // Step 2: MemberB moves party to loading-bay (rev 2 -> 3, zero travel RNG).
+        using var travelResponse = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/investigation/travel",
+            memberB.PlayerSessionToken,
+            new { expectedGameRevision = 2, characterId = charBId, exitId = "to-loading-bay" },
+            app);
+        Assert.Equal(HttpStatusCode.OK, travelResponse.StatusCode);
+        var httpMemberBRev3 = Assert.IsType<GameSnapshot>(await travelResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+        Assert.Equal(1, dice.PercentileCalls);
+
+        var liveOwnerRev3 = await Waiter(ownerByRev, 3).Task.WaitAsync(EventTimeout);
+        var liveMemberBRev3 = await Waiter(memberBByRev, 3).Task.WaitAsync(EventTimeout);
+        var liveHostRev3 = await Waiter(hostByRev, 3).Task.WaitAsync(EventTimeout);
+
+        // Verify parity across POST/live/GET/reconnect after travel.
+        Assert.Equal("loading-bay", liveOwnerRev3.Investigation!.SceneId);
+        Assert.Empty(liveOwnerRev3.Investigation.AvailableExits!);
+        Assert.Single(liveOwnerRev3.Investigation.AvailableActions, action => action.ActionId == "search-crates");
+        Assert.Equal(clue1, Assert.Single(liveOwnerRev3.Investigation.DiscoveredClues));
+        Assert.Equal("search-desk", liveOwnerRev3.Investigation.LastAttempt!.ActionId);
+
+        Assert.Equal("loading-bay", httpMemberBRev3.Investigation!.SceneId);
+        Assert.Empty(httpMemberBRev3.Investigation.AvailableExits!);
+        Assert.Single(httpMemberBRev3.Investigation.AvailableActions, action => action.ActionId == "search-crates");
+        Assert.Empty(httpMemberBRev3.Investigation.DiscoveredClues);
+        Assert.Null(httpMemberBRev3.Investigation.LastAttempt);
+        Assert.Equal(JsonSerializer.Serialize(httpMemberBRev3, webOptions), JsonSerializer.Serialize(liveMemberBRev3, webOptions));
+        Assert.Null(liveHostRev3.Investigation);
+
+        var getOwnerRev3 = await GetSnapshotAsync(memberA.PlayerSessionToken);
+        var getMemberBRev3 = await GetSnapshotAsync(memberB.PlayerSessionToken);
+        var getHostRev3 = await GetSnapshotAsync(room.PlayerSessionToken);
+        Assert.Equal(JsonSerializer.Serialize(liveOwnerRev3, webOptions), JsonSerializer.Serialize(getOwnerRev3, webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveMemberBRev3, webOptions), JsonSerializer.Serialize(getMemberBRev3, webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveHostRev3, webOptions), JsonSerializer.Serialize(getHostRev3, webOptions));
+
+        var attachOwnerRev3 = await ReattachSnapshotAsync(memberA.PlayerSessionToken, 3);
+        var attachMemberBRev3 = await ReattachSnapshotAsync(memberB.PlayerSessionToken, 3);
+        var attachHostRev3 = await ReattachSnapshotAsync(room.PlayerSessionToken, 3);
+        Assert.Equal(JsonSerializer.Serialize(liveOwnerRev3, webOptions), JsonSerializer.Serialize(attachOwnerRev3, webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveMemberBRev3, webOptions), JsonSerializer.Serialize(attachMemberBRev3, webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveHostRev3, webOptions), JsonSerializer.Serialize(attachHostRev3, webOptions));
+        Assert.Equal(1, dice.PercentileCalls);
+
+        // Step 3: MemberA searches loading-bay crates (rev 3 -> 4, 2nd roll).
+        using var search2Response = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/investigation/search",
+            memberA.PlayerSessionToken,
+            new { expectedGameRevision = 3, characterId = charAId, actionId = "search-crates" },
+            app);
+        Assert.Equal(HttpStatusCode.OK, search2Response.StatusCode);
+        var httpOwnerRev4 = Assert.IsType<GameSnapshot>(await search2Response.Content.ReadFromJsonAsync<GameSnapshot>());
+
+        var liveOwnerRev4 = await Waiter(ownerByRev, 4).Task.WaitAsync(EventTimeout);
+        var liveMemberBRev4 = await Waiter(memberBByRev, 4).Task.WaitAsync(EventTimeout);
+        var liveHostRev4 = await Waiter(hostByRev, 4).Task.WaitAsync(EventTimeout);
+
+        await Task.Delay(150);
+        Assert.Empty(checkResolvedEvents);
+        Assert.Equal(2, dice.PercentileCalls);
+
+        Assert.Equal(4, httpOwnerRev4.Revision);
+        Assert.Null(httpOwnerRev4.LastCheck);
+        Assert.Equal("loading-bay", httpOwnerRev4.Investigation!.SceneId);
+        Assert.Empty(httpOwnerRev4.Investigation.AvailableActions);
+        Assert.Empty(httpOwnerRev4.Investigation.AvailableExits!);
+        Assert.Equal("search-crates", httpOwnerRev4.Investigation.LastAttempt!.ActionId);
+        var check2Id = httpOwnerRev4.Investigation.LastAttempt.CheckId;
+        Assert.NotEqual(check1Id, check2Id);
+        Assert.Equal(2, httpOwnerRev4.Investigation.DiscoveredClues.Count);
+        Assert.Equal("shipping-note", httpOwnerRev4.Investigation.DiscoveredClues[0].ClueId);
+        Assert.Equal(check1Id, httpOwnerRev4.Investigation.DiscoveredClues[0].SourceCheckId);
+        Assert.Equal("crate-marking", httpOwnerRev4.Investigation.DiscoveredClues[1].ClueId);
+        Assert.Equal(check2Id, httpOwnerRev4.Investigation.DiscoveredClues[1].SourceCheckId);
+        Assert.Equal(JsonSerializer.Serialize(httpOwnerRev4, webOptions), JsonSerializer.Serialize(liveOwnerRev4, webOptions));
+
+        // Isolation for MemberB and non-owner Host at rev 4.
+        var memberBJson4 = JsonSerializer.Serialize(liveMemberBRev4, webOptions);
+        Assert.DoesNotContain("shipping-note", memberBJson4, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("crate-marking", memberBJson4, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("chalk mark", memberBJson4, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(check1Id.ToString(), memberBJson4, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(check2Id.ToString(), memberBJson4, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(liveMemberBRev4.Investigation!.AvailableActions, action => action.ActionId == "search-crates");
+        Assert.Null(liveHostRev4.Investigation);
+        var hostJson4 = JsonSerializer.Serialize(liveHostRev4, webOptions);
+        Assert.DoesNotContain("crate-marking", hostJson4, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("chalk mark", hostJson4, StringComparison.OrdinalIgnoreCase);
+
+        var publicationsAfterSearch2 = tracker.GetPublishedRevisions().ToArray();
+
+        // Parity across HTTP GET and reconnect AttachSession at rev 4 without extra dice or publications.
+        Assert.Equal(JsonSerializer.Serialize(httpOwnerRev4, webOptions), JsonSerializer.Serialize(await GetSnapshotAsync(memberA.PlayerSessionToken), webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveMemberBRev4, webOptions), JsonSerializer.Serialize(await GetSnapshotAsync(memberB.PlayerSessionToken), webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveHostRev4, webOptions), JsonSerializer.Serialize(await GetSnapshotAsync(room.PlayerSessionToken), webOptions));
+
+        Assert.Equal(JsonSerializer.Serialize(httpOwnerRev4, webOptions), JsonSerializer.Serialize(await ReattachSnapshotAsync(memberA.PlayerSessionToken, 4), webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveMemberBRev4, webOptions), JsonSerializer.Serialize(await ReattachSnapshotAsync(memberB.PlayerSessionToken, 4), webOptions));
+        Assert.Equal(JsonSerializer.Serialize(liveHostRev4, webOptions), JsonSerializer.Serialize(await ReattachSnapshotAsync(room.PlayerSessionToken, 4), webOptions));
+
+        // Stale and duplicate travel retries cause zero extra dice or publications.
+        using var staleTravelRetry = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/investigation/travel",
+            memberB.PlayerSessionToken,
+            new { expectedGameRevision = 2, characterId = charBId, exitId = "to-loading-bay" },
+            app);
+        Assert.Equal(HttpStatusCode.Conflict, staleTravelRetry.StatusCode);
+
+        using var duplicateTravelRetry = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/investigation/travel",
+            memberB.PlayerSessionToken,
+            new { expectedGameRevision = 4, characterId = charBId, exitId = "to-loading-bay" },
+            app);
+        Assert.Equal(HttpStatusCode.BadRequest, duplicateTravelRetry.StatusCode);
+
+        Assert.Equal(2, dice.PercentileCalls);
+        Assert.Equal(publicationsAfterSearch2, tracker.GetPublishedRevisions());
+        Assert.Empty(checkResolvedEvents);
+    }
+
+    [Fact]
     public async Task NpcCombat_LostHttpSuccessThenOldRevisionRetryReplaysNeitherPassNorBegin()
     {
         using var app = CreateDeterministicFactory([], [], ObserveContinuation);

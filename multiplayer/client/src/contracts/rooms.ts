@@ -127,17 +127,31 @@ export interface InvestigationClueSnapshot {
   sourceCheckId: string;
 }
 
+export interface InvestigationExitSnapshot {
+  exitId: string;
+  label: string;
+  characterId: string;
+  destinationSceneId?: string | null;
+}
+
 export interface InvestigationSnapshot {
   sceneId: string;
   availableActions: InvestigationActionSnapshot[];
   lastAttempt: InvestigationAttemptResultSnapshot | null;
   discoveredClues: InvestigationClueSnapshot[];
+  availableExits?: InvestigationExitSnapshot[];
 }
 
 export interface SearchInvestigationRequest {
   expectedGameRevision: number;
   characterId: string;
   actionId: string;
+}
+
+export interface TravelInvestigationRequest {
+  expectedGameRevision: number;
+  characterId: string;
+  exitId: string;
 }
 
 export interface GameSnapshot {
