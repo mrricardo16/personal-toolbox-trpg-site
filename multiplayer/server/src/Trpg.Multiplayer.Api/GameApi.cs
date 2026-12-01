@@ -9,7 +9,12 @@ namespace Trpg.Multiplayer.Api;
 
 public static class GameApi
 {
+    private const int MaxStartCombatRequestBytes = 16_384;
     private static readonly JsonSerializerOptions CombatRequestJsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions StartCombatRequestJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    };
 
     public static void MapGameEndpoints(this WebApplication app)
     {
@@ -19,6 +24,191 @@ public static class GameApi
         app.MapPost("/api/rooms/{roomId:guid}/game/combat/melee-attack", MeleeAttackAsync);
         app.MapPost("/api/rooms/{roomId:guid}/game/combat/respond", RespondAsync);
         app.MapPost("/api/rooms/{roomId:guid}/game/combat/pass", PassCombatAsync);
+        app.MapGet("/api/rooms/{roomId:guid}/game/combat/encounters", GetCombatEncountersAsync);
+        app.MapPost("/api/rooms/{roomId:guid}/game/combat/start", StartCombatAsync);
+    }
+
+    private static async Task<IResult> GetCombatEncountersAsync(
+        Guid roomId,
+        HttpRequest httpRequest,
+        IPlayerSessionStore sessions,
+        IRoomStore rooms,
+        ICombatEncounterCatalog catalog,
+        RoomMutationDeliveryGate mutationGate)
+    {
+        if (!TryGetSession(httpRequest, sessions, out var session))
+        {
+            return CombatIntentError(StatusCodes.Status401Unauthorized, "invalid_session");
+        }
+
+        var access = CheckHostAccess(roomId, session!, rooms);
+        if (access is not null)
+        {
+            return access;
+        }
+
+        return await mutationGate.RunAsync(roomId, () =>
+        {
+            var rechecked = TryGetSession(httpRequest, sessions, out var currentSession)
+                ? CheckHostAccess(roomId, currentSession!, rooms)
+                : CombatIntentError(StatusCodes.Status401Unauthorized, "invalid_session");
+            return Task.FromResult<IResult>(rechecked ?? Results.Ok(catalog.ListForHost()));
+        });
+    }
+
+    private static async Task<IResult> StartCombatAsync(
+        Guid roomId,
+        HttpRequest httpRequest,
+        IPlayerSessionStore sessions,
+        IRoomStore rooms,
+        RoomMutationDeliveryGate mutationGate,
+        ICombatEncounterStartCoordinator starts)
+    {
+        if (!TryGetSession(httpRequest, sessions, out var session))
+        {
+            return CombatIntentError(StatusCodes.Status401Unauthorized, "invalid_session");
+        }
+
+        var access = CheckHostAccess(roomId, session!, rooms);
+        if (access is not null)
+        {
+            return access;
+        }
+
+        if (!httpRequest.HasJsonContentType())
+        {
+            return CombatIntentError(StatusCodes.Status400BadRequest, "invalid_intent");
+        }
+
+        var request = await ReadBoundedStartCombatRequestAsync(httpRequest);
+        if (request is null
+            || request.ExpectedGameRevision <= 0
+            || request.RequestId == Guid.Empty
+            || string.IsNullOrWhiteSpace(request.EncounterId)
+            || request.EncounterId.Length > 80
+            || request.EncounterId != request.EncounterId.Trim()
+            || request.CharacterIds is not { Count: > 0 and <= 16 }
+            || request.CharacterIds.Any(id => id == Guid.Empty)
+            || request.CharacterIds.Distinct().Count() != request.CharacterIds.Count)
+        {
+            return CombatIntentError(StatusCodes.Status400BadRequest, "invalid_intent");
+        }
+
+        return await mutationGate.RunAsync(roomId, async () =>
+        {
+            var rechecked = TryGetSession(httpRequest, sessions, out var currentSession)
+                ? CheckHostAccess(roomId, currentSession!, rooms)
+                : CombatIntentError(StatusCodes.Status401Unauthorized, "invalid_session");
+            if (rechecked is not null)
+            {
+                return rechecked;
+            }
+
+            try
+            {
+                var result = await starts.StartAsync(roomId, currentSession!.PlayerId, request);
+                return result.IsSuccess
+                    ? Results.Ok(result.Snapshot)
+                    : ToCombatStartError(roomId, httpRequest, result.Error!.Value, result.CurrentGameRevision);
+            }
+            catch (CommittedCombatTransitionException exception)
+            {
+                httpRequest.HttpContext.RequestServices
+                    .GetRequiredService<ILoggerFactory>()
+                    .CreateLogger(typeof(GameApi).FullName ?? nameof(GameApi))
+                    .LogError(exception, "Combat Start committed but publication failed. RoomId: {RoomId}, Revision: {Revision}", roomId, exception.State.Revision);
+                return CombatIntentError(StatusCodes.Status503ServiceUnavailable, "request_in_progress");
+            }
+            catch (CombatDamageCommitInvariantException exception)
+            {
+                return CombatStartInvariantError(roomId, httpRequest, exception);
+            }
+            catch (CombatDamageStateInvariantException exception)
+            {
+                return CombatStartInvariantError(roomId, httpRequest, exception);
+            }
+            catch (PlayerCombatIntentInvariantException exception)
+            {
+                return CombatStartInvariantError(roomId, httpRequest, exception);
+            }
+            catch (NpcCombatContinuationInvariantException exception)
+            {
+                return CombatStartInvariantError(roomId, httpRequest, exception);
+            }
+        });
+    }
+
+    private static IResult? CheckHostAccess(Guid roomId, PlayerSessionContext session, IRoomStore rooms)
+    {
+        if (session.RoomId != roomId)
+        {
+            return CombatIntentError(StatusCodes.Status403Forbidden, "not_member");
+        }
+
+        if (!rooms.TryGet(roomId, out var room) || room is null)
+        {
+            return CombatIntentError(StatusCodes.Status404NotFound, "room_not_found");
+        }
+
+        if (room.Status == RoomStatus.Closed)
+        {
+            return CombatIntentError(StatusCodes.Status401Unauthorized, "invalid_session");
+        }
+
+        if (!room.Players.Any(player => player.PlayerId == session.PlayerId))
+        {
+            return CombatIntentError(StatusCodes.Status403Forbidden, "not_member");
+        }
+
+        return room.HostPlayerId == session.PlayerId
+            ? null
+            : CombatIntentError(StatusCodes.Status403Forbidden, "not_host");
+    }
+
+    private static IResult CombatStartInvariantError(Guid roomId, HttpRequest request, Exception exception)
+    {
+        request.HttpContext.RequestServices
+            .GetRequiredService<ILoggerFactory>()
+            .CreateLogger(typeof(GameApi).FullName ?? nameof(GameApi))
+            .LogError(exception, "Combat Start invariant failure. RoomId: {RoomId}", roomId);
+        return CombatIntentError(StatusCodes.Status500InternalServerError, "combat_consistency_failure");
+    }
+
+    private static IResult ToCombatStartError(
+        Guid roomId,
+        HttpRequest request,
+        CombatStartError error,
+        long? currentGameRevision)
+    {
+        if (error == CombatStartError.CombatConsistencyFailure)
+        {
+            request.HttpContext.RequestServices
+                .GetRequiredService<ILoggerFactory>()
+                .CreateLogger(typeof(GameApi).FullName ?? nameof(GameApi))
+                .LogError("Combat Start coordinator reported a terminal consistency failure. RoomId: {RoomId}", roomId);
+            return CombatIntentError(StatusCodes.Status500InternalServerError, "combat_consistency_failure");
+        }
+
+        return error switch
+        {
+            CombatStartError.InvalidIntent => CombatIntentError(StatusCodes.Status400BadRequest, "invalid_intent"),
+            CombatStartError.RoomNotFound => CombatIntentError(StatusCodes.Status404NotFound, "room_not_found"),
+            CombatStartError.RoomClosed => CombatIntentError(StatusCodes.Status401Unauthorized, "invalid_session"),
+            CombatStartError.NotMember => CombatIntentError(StatusCodes.Status403Forbidden, "not_member"),
+            CombatStartError.NotHost => CombatIntentError(StatusCodes.Status403Forbidden, "not_host"),
+            CombatStartError.GameNotFound => CombatIntentError(StatusCodes.Status404NotFound, "game_not_found"),
+            CombatStartError.EncounterNotFound => CombatIntentError(StatusCodes.Status404NotFound, "encounter_not_found"),
+            CombatStartError.StaleGameRevision => Results.Json(
+                new CombatIntentErrorResponse("stale_game_revision", currentGameRevision),
+                statusCode: StatusCodes.Status409Conflict),
+            CombatStartError.CombatAlreadyActive => CombatIntentError(StatusCodes.Status409Conflict, "combat_already_active"),
+            CombatStartError.InvalidRoster => CombatIntentError(StatusCodes.Status409Conflict, "invalid_roster"),
+            CombatStartError.RequestIdConflict => CombatIntentError(StatusCodes.Status409Conflict, "request_id_conflict"),
+            CombatStartError.RequestInProgress => CombatIntentError(StatusCodes.Status503ServiceUnavailable, "request_in_progress"),
+            CombatStartError.RequestRecoveryExpired => CombatIntentError(StatusCodes.Status410Gone, "request_recovery_expired"),
+            CombatStartError.RequestStoreFull => CombatIntentError(StatusCodes.Status503ServiceUnavailable, "request_store_full"),
+            _ => CombatIntentError(StatusCodes.Status500InternalServerError, "combat_consistency_failure")
+        };
     }
 
     private static async Task<IResult> MeleeAttackAsync(
@@ -201,15 +391,57 @@ public static class GameApi
             "combat_consistency_failure");
     }
 
-    private static async Task<T?> ReadCombatRequestAsync<T>(HttpRequest request)
+    private static async Task<T?> ReadCombatRequestAsync<T>(
+        HttpRequest request,
+        JsonSerializerOptions? jsonOptions = null)
         where T : class
     {
         try
         {
             return await JsonSerializer.DeserializeAsync<T>(
                 request.Body,
-                CombatRequestJsonOptions,
+                jsonOptions ?? CombatRequestJsonOptions,
                 request.HttpContext.RequestAborted);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<StartCombatRequest?> ReadBoundedStartCombatRequestAsync(HttpRequest request)
+    {
+        if (request.ContentLength is > MaxStartCombatRequestBytes)
+        {
+            return null;
+        }
+
+        using var body = new MemoryStream();
+        var buffer = new byte[4096];
+        while (body.Length <= MaxStartCombatRequestBytes)
+        {
+            var remaining = MaxStartCombatRequestBytes + 1 - (int)body.Length;
+            var read = await request.Body.ReadAsync(
+                buffer.AsMemory(0, Math.Min(buffer.Length, remaining)),
+                request.HttpContext.RequestAborted);
+            if (read == 0)
+            {
+                break;
+            }
+
+            await body.WriteAsync(buffer.AsMemory(0, read), request.HttpContext.RequestAborted);
+        }
+
+        if (body.Length > MaxStartCombatRequestBytes)
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<StartCombatRequest>(
+                body.GetBuffer().AsSpan(0, (int)body.Length),
+                StartCombatRequestJsonOptions);
         }
         catch (JsonException)
         {

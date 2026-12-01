@@ -27,7 +27,7 @@ public sealed record GameSnapshot(
 
 public static class GameProjection
 {
-    public static GameSnapshot Build(MultiplayerGameState state, Guid viewerPlayerId)
+    public static GameSnapshot Build(MultiplayerGameState state, Guid viewerPlayerId, bool isHost = false)
     {
         return new GameSnapshot(
             state.RoomId,
@@ -53,11 +53,15 @@ public static class GameProjection
                             character.Health.Stabilized is not null)
                         : null))
                 .ToArray(),
-            state.LastCheck,
-            BuildCombat(state.Combat, viewerPlayerId));
+            IsHostObserver(state.Combat, viewerPlayerId, isHost) ? null : state.LastCheck,
+            BuildCombat(state.Combat, viewerPlayerId, isHost));
     }
 
-    private static CombatSnapshot? BuildCombat(CombatSession? session, Guid viewerPlayerId)
+    private static bool IsHostObserver(CombatSession? session, Guid viewerPlayerId, bool isHost) =>
+        isHost && session is not null
+        && session.Participants.All(participant => participant.OwnerPlayerId != viewerPlayerId);
+
+    private static CombatSnapshot? BuildCombat(CombatSession? session, Guid viewerPlayerId, bool isHost)
     {
         if (session is null)
         {
@@ -70,7 +74,7 @@ public static class GameProjection
             .ToHashSet(StringComparer.Ordinal);
         if (viewerParticipantIds.Count == 0)
         {
-            return null;
+            return isHost ? BuildHostObserverCombat(session) : null;
         }
 
         var currentActorParticipantId = session.TurnIndex >= 0 && session.TurnIndex < session.Order.Count
@@ -107,7 +111,37 @@ public static class GameProjection
                     GetPendingRole(session.PendingExchange, viewerParticipantIds),
                     "awaiting_response"),
             BuildLastDamage(session.DamageDispositions),
-            BuildViewerActions(session, viewerPlayerId, currentActorParticipantId));
+            BuildViewerActions(session, viewerPlayerId, currentActorParticipantId),
+            session.EncounterId,
+            session.CombatId);
+    }
+
+    private static CombatSnapshot BuildHostObserverCombat(CombatSession session)
+    {
+        var currentActorParticipantId = session.TurnIndex >= 0 && session.TurnIndex < session.Order.Count
+            ? session.Order[session.TurnIndex].Value
+            : null;
+        return new CombatSnapshot(
+            session.Active,
+            session.Round,
+            currentActorParticipantId,
+            session.Participants
+                .Select(participant => new CombatParticipantSnapshot(
+                    participant.ParticipantId.Value,
+                    participant.CharacterId,
+                    participant.Label,
+                    participant.Side,
+                    participant.Active,
+                    participant.ParticipantId.Value == currentActorParticipantId,
+                    false,
+                    null))
+                .ToArray(),
+            null,
+            session.PendingExchange is null ? null : new CombatPendingSnapshot("observer", "awaiting_response"),
+            null,
+            null,
+            session.EncounterId,
+            session.CombatId);
     }
 
     private static CombatViewerActionsSnapshot? BuildViewerActions(

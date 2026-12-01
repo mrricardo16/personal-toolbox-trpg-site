@@ -47,4 +47,13 @@ internal interface IInternalNpcCombatTurnExecutor
 internal interface ICombatContinuationCoordinator
 {
     Task<CombatContinuationOutcome> ContinueAsync(MultiplayerGameState entryState);
+
+    async Task<CombatContinuationOutcome> ContinueAsync(
+        MultiplayerGameState entryState,
+        Func<MultiplayerGameState, Task> checkpoint)
+    {
+        var outcome = await ContinueAsync(entryState);
+        await checkpoint(outcome.State);
+        return outcome;
+    }
 }

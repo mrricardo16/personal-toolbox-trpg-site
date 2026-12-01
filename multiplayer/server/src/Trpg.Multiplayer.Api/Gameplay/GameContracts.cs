@@ -22,7 +22,10 @@ internal sealed record StartCombatCommand(
     Guid AuthorizedPlayerId,
     long ExpectedGameRevision,
     IReadOnlyList<Guid> CharacterIds,
-    IReadOnlyList<OpponentDefinition> Opponents);
+    IReadOnlyList<OpponentDefinition> Opponents)
+{
+    internal string EncounterId { get; init; } = "internal";
+}
 
 internal sealed record BeginOpposedExchangeCommand(
     Guid RoomId,
@@ -208,7 +211,9 @@ public sealed record CombatSnapshot(
     CombatExchangeSnapshot? LastExchange,
     CombatPendingSnapshot? Pending,
     CombatDamageSnapshot? LastDamage = null,
-    CombatViewerActionsSnapshot? ViewerActions = null);
+    CombatViewerActionsSnapshot? ViewerActions = null,
+    string? EncounterId = null,
+    Guid? CombatId = null);
 
 public sealed record ApplyDamageCommand(
     Guid RoomId,
@@ -254,7 +259,8 @@ public enum GameErrorCode
     PendingConflict,
     EndedCombat,
     InvalidExchange,
-    StateConflict
+    StateConflict,
+    CombatAlreadyActive
 }
 
 public sealed class GameResult<T>

@@ -33,4 +33,23 @@ describe('game snapshot recovery state', () => {
       'room-1',
     )).toBe(false);
   });
+
+  it('rejects an older cached completed Start replay snapshot after canonical revision has advanced', () => {
+    const newerActive = combatSnapshot(4, {
+      actorCharacterId: 'character-1',
+      canMeleeAttack: true,
+      canPass: true,
+      eligibleTargetParticipantIds: ['opponent:0'],
+      pendingResponse: null,
+    });
+    const olderCachedStart = combatSnapshot(3, {
+      actorCharacterId: null,
+      canMeleeAttack: false,
+      canPass: false,
+      eligibleTargetParticipantIds: [],
+      pendingResponse: { exchangeId: 'exchange-1', availableResponses: ['dodge', 'fight_back'] },
+    });
+
+    expect(shouldAcceptGameSnapshot(newerActive, olderCachedStart, 'room-1')).toBe(false);
+  });
 });

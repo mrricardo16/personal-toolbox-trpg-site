@@ -1,12 +1,14 @@
 using Microsoft.AspNetCore.SignalR;
 using Trpg.Multiplayer.Api.Gameplay;
+using Trpg.Multiplayer.Api.Rooms;
 
 namespace Trpg.Multiplayer.Api.Realtime;
 
 public sealed class SignalRGameRealtimeNotifier(
     IHubContext<RoomHub, IRoomClient> hubContext,
     IGameStateStore states,
-    IPlayerConnectionRegistry connections) : IGameRealtimeNotifier
+    IPlayerConnectionRegistry connections,
+    IRoomStore? rooms = null) : IGameRealtimeNotifier
 {
     public async Task PublishGameSnapshotAsync(Guid roomId)
     {
@@ -19,7 +21,10 @@ public sealed class SignalRGameRealtimeNotifier(
         {
             await hubContext.Clients
                 .Client(connection.ConnectionId)
-                .GameSnapshot(GameProjection.Build(state, connection.PlayerId));
+                .GameSnapshot(GameProjection.Build(
+                    state,
+                    connection.PlayerId,
+                    rooms is not null && rooms.TryGet(roomId, out var room) && room?.HostPlayerId == connection.PlayerId));
         }
     }
 
@@ -43,6 +48,9 @@ public sealed class SignalRGameRealtimeNotifier(
 
         await hubContext.Clients
             .Client(connectionId)
-            .GameSnapshot(GameProjection.Build(state, playerId));
+            .GameSnapshot(GameProjection.Build(
+                state,
+                playerId,
+                rooms is not null && rooms.TryGet(roomId, out var room) && room?.HostPlayerId == playerId));
     }
 }

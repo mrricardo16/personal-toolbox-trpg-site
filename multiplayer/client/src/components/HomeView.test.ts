@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mount } from '@vue/test-utils';
+import { flushPromises, mount } from '@vue/test-utils';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { GameSnapshot } from '../contracts/rooms';
@@ -301,9 +301,9 @@ describe('lobby views', () => {
     expect(meleeAttack).not.toHaveBeenCalled();
   });
 
-  it('contains no Start End Damage or NPC actor controls', () => {
+  it('contains no End Damage or NPC actor controls', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/components/LobbyView.vue'), 'utf8');
-    expect(source).not.toMatch(/combat-(?:start|end|damage|npc)|Start Combat|End Combat|Apply Damage|NPC/i);
+    expect(source).not.toMatch(/combat-(?:end|damage|npc)|End Combat|Apply Damage|NPC/i);
   });
 
   it('contains no client combat legality dice opposed damage turn or round calculation', () => {
@@ -311,16 +311,326 @@ describe('lobby views', () => {
     expect(source).not.toMatch(/\b(?:rollDice|parseDice|calculateInitiative|calculateEligibleTargets|resolveOpposed|calculateDamage|applyDamage|advanceTurn|advanceRound)\b/);
   });
 
-  it('exposes no public Start End Damage or NPC actor combat API', () => {
+  it('exposes only the approved encounter list and Start routes', () => {
     const methodNames = Object.getOwnPropertyNames(RoomsApi.prototype);
+    expect(methodNames).toEqual(expect.arrayContaining(['getCombatEncounters', 'startCombat']));
     expect(methodNames).not.toEqual(expect.arrayContaining([
-      'startCombat', 'endCombat', 'damageCombat', 'resolveCombatDamage',
+      'endCombat', 'damageCombat', 'resolveCombatDamage',
       'npcAttack', 'npcMeleeAttack', 'npcPass',
     ]));
 
     const source = readClientProductionSource(resolve(process.cwd(), 'src'));
-    expect(source).not.toMatch(/combat\/(?:start|end|damage|resolve-damage)/i);
+    expect(source).not.toMatch(/combat\/(?:end|damage|resolve-damage)/i);
     expect(source).not.toMatch(/\bNpc\w*(?:Attack|Pass)\b|\b(?:Attack|Pass)\w*Npc\b/);
+  });
+
+  it('initializes every room member with combat-ready validated stats and health', async () => {
+    const initializedSnapshot: GameSnapshot = {
+      roomId: 'room-1',
+      revision: 1,
+      status: 'Active',
+      createdAt: '2026-11-25T00:00:00Z',
+      characters: [
+        {
+          characterId: 'host-char',
+          ownerPlayerId: 'host',
+          name: 'Host Character',
+          checkValues: { spotHidden: 60, dex: 60, fighting_brawl: 50, dodge: 30, str: 55, siz: 55 },
+          health: { currentHp: 12, maxHp: 12, majorWound: false, unconscious: false, dying: false, dead: false, stabilized: false },
+        },
+        {
+          characterId: 'member-char',
+          ownerPlayerId: 'member',
+          name: 'Member Character',
+          checkValues: {},
+          health: null,
+        },
+      ],
+      combat: null,
+    };
+    const api = {
+      initializeGame: vi.fn().mockResolvedValue(initializedSnapshot),
+      getCombatEncounters: vi.fn().mockResolvedValue([]),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [
+        { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+        { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+      ],
+      aiConfiguration: null,
+    };
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'host', gameSnapshot: null, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'host-token', room },
+    });
+
+    const initButton = wrapper.findAll('button').find((button) => button.text().includes('Initialize check game'));
+    expect(initButton).toBeDefined();
+    await initButton!.trigger('click');
+    await flushPromises();
+
+    expect(api.initializeGame).toHaveBeenCalledWith('room-1', 'host-token', {
+      characters: [
+        {
+          playerId: 'host',
+          name: 'Host Character',
+          checkValues: { spotHidden: 60, dex: 60, fighting_brawl: 50, dodge: 30, str: 55, siz: 55 },
+          health: { currentHp: 12, maxHp: 12, con: 60 },
+        },
+        {
+          playerId: 'member',
+          name: 'Member Character',
+          checkValues: { spotHidden: 60, dex: 60, fighting_brawl: 50, dodge: 30, str: 55, siz: 55 },
+          health: { currentHp: 12, maxHp: 12, con: 60 },
+        },
+      ],
+    });
+    expect(wrapper.emitted('gameSnapshot')?.[0]).toEqual([initializedSnapshot]);
+  });
+
+  it('lets only the host choose an encounter and ordered member investigators to start Combat', async () => {
+    const api = {
+      getCombatEncounters: vi.fn().mockResolvedValue([{ encounterId: 'warehouse-ambush', label: 'Warehouse Ambush' }]),
+      startCombat: vi.fn().mockResolvedValue({
+        roomId: 'room-1', revision: 3, status: 'Active', createdAt: '2026-11-17T00:00:00Z',
+        characters: [], combat: { active: true, round: 1, currentActorParticipantId: null, participants: [], lastExchange: null, pending: null },
+      }),
+    } as unknown as RoomsApi;
+    const gameSnapshot: GameSnapshot = {
+      roomId: 'room-1', revision: 1, status: 'Active', createdAt: '2026-11-17T00:00:00Z',
+      characters: [
+        { characterId: 'host-character', ownerPlayerId: 'host', name: 'Host Investigator', checkValues: {}, health: null },
+        { characterId: 'member-character', ownerPlayerId: 'member', name: 'Member Investigator', checkValues: {}, health: null },
+      ],
+      combat: null,
+    };
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [
+        { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+        { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+      ], aiConfiguration: null,
+    };
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'host', gameSnapshot, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'host-token', room },
+    });
+    await flushPromises();
+    expect(api.getCombatEncounters).toHaveBeenCalledWith('room-1', 'host-token');
+    expect(wrapper.find('[data-testid="combat-encounter"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="select-investigator-member-character"]').setValue(true);
+    await wrapper.get('[data-testid="select-investigator-host-character"]').setValue(true);
+    await wrapper.get('[data-testid="combat-encounter"]').setValue('warehouse-ambush');
+    await wrapper.get('[data-testid="combat-start"]').trigger('click');
+    await flushPromises();
+
+    expect(api.startCombat).toHaveBeenCalledWith('room-1', 'host-token', expect.objectContaining({
+      expectedGameRevision: 1,
+      encounterId: 'warehouse-ambush',
+      characterIds: ['member-character', 'host-character'],
+    }));
+    const request = vi.mocked(api.startCombat).mock.calls[0][2];
+    expect(request.requestId).toMatch(/^[0-9a-f-]{36}$/i);
+
+    const memberView = mount(LobbyView, {
+      props: { currentPlayerId: 'member', gameSnapshot, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room },
+    });
+    await flushPromises();
+    expect(api.getCombatEncounters).toHaveBeenCalledTimes(1);
+    expect(memberView.find('[data-testid="combat-start"]').exists()).toBe(false);
+  });
+
+  it('releases an invalid roster request so the Host can correct selection and submit a new request', async () => {
+    const completed: GameSnapshot = {
+      roomId: 'room-1', revision: 2, status: 'Active', createdAt: '2026-11-17T00:00:00Z',
+      characters: [], combat: null,
+    };
+    const api = {
+      getCombatEncounters: vi.fn().mockResolvedValue([{ encounterId: 'warehouse-ambush', label: 'Warehouse Ambush' }]),
+      startCombat: vi.fn()
+        .mockRejectedValueOnce(new ApiRequestError(409, 'Room unavailable', 'invalid_roster'))
+        .mockResolvedValueOnce(completed),
+      getGame: vi.fn(),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [
+        { playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true },
+        { playerId: 'member', nickname: 'Member', isHost: false, isReady: true, isConnected: true },
+      ],
+      aiConfiguration: null,
+    };
+    const initial: GameSnapshot = {
+      roomId: 'room-1', revision: 1, status: 'Active', createdAt: '2026-11-17T00:00:00Z',
+      characters: [
+        { characterId: 'host-character', ownerPlayerId: 'host', name: 'Host Investigator', checkValues: {}, health: null },
+        { characterId: 'member-character', ownerPlayerId: 'member', name: 'Member Investigator', checkValues: {}, health: null },
+      ],
+      combat: null,
+    };
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'host', gameSnapshot: initial, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'host-token', room },
+    });
+    await flushPromises();
+    await wrapper.get('[data-testid="combat-encounter"]').setValue('warehouse-ambush');
+    await wrapper.get('[data-testid="select-investigator-host-character"]').setValue(true);
+    await wrapper.get('[data-testid="combat-start"]').trigger('click');
+    await flushPromises();
+
+    const rejectedRequest = vi.mocked(api.startCombat).mock.calls[0][2];
+    expect(wrapper.find('[data-testid="combat-start-retry"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="combat-start"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="select-investigator-host-character"]').setValue(false);
+    await wrapper.get('[data-testid="select-investigator-member-character"]').setValue(true);
+    await wrapper.get('[data-testid="combat-start"]').trigger('click');
+    await flushPromises();
+
+    const correctedRequest = vi.mocked(api.startCombat).mock.calls[1][2];
+    expect(correctedRequest).toMatchObject({
+      expectedGameRevision: 1,
+      encounterId: 'warehouse-ambush',
+      characterIds: ['member-character'],
+    });
+    expect(correctedRequest.requestId).not.toBe(rejectedRequest.requestId);
+    expect(wrapper.emitted('gameSnapshot')?.at(-1)?.[0]).toEqual(completed);
+  });
+
+  it('refreshes after a stale Start revision and permits a new selection request', async () => {
+    const refreshed: GameSnapshot = {
+      roomId: 'room-1', revision: 2, status: 'Active', createdAt: '2026-11-17T00:00:00Z',
+      characters: [
+        { characterId: 'host-character', ownerPlayerId: 'host', name: 'Host Investigator', checkValues: {}, health: null },
+      ],
+      combat: null,
+    };
+    const api = {
+      getCombatEncounters: vi.fn().mockResolvedValue([{ encounterId: 'warehouse-ambush', label: 'Warehouse Ambush' }]),
+      startCombat: vi.fn()
+        .mockRejectedValueOnce(new ApiRequestError(409, 'Room unavailable', 'stale_game_revision', 2))
+        .mockResolvedValueOnce(refreshed),
+      getGame: vi.fn().mockResolvedValue(refreshed),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 1, status: 'Open', revision: 1,
+      players: [{ playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true }],
+      aiConfiguration: null,
+    };
+    const initial: GameSnapshot = {
+      ...refreshed,
+      revision: 1,
+    };
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'host', gameSnapshot: initial, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'host-token', room },
+    });
+    await flushPromises();
+    await wrapper.get('[data-testid="combat-encounter"]').setValue('warehouse-ambush');
+    await wrapper.get('[data-testid="select-investigator-host-character"]').setValue(true);
+    await wrapper.get('[data-testid="combat-start"]').trigger('click');
+    await flushPromises();
+
+    const staleRequest = vi.mocked(api.startCombat).mock.calls[0][2];
+    expect(api.getGame).toHaveBeenCalledWith('room-1', 'host-token');
+    expect(wrapper.emitted('gameSnapshot')?.[0]).toEqual([refreshed]);
+    expect(wrapper.find('[data-testid="combat-start-retry"]').exists()).toBe(false);
+    await wrapper.setProps({ gameSnapshot: refreshed });
+    await wrapper.get('[data-testid="combat-start"]').trigger('click');
+    await flushPromises();
+
+    const retried = vi.mocked(api.startCombat).mock.calls[1][2];
+    expect(retried.expectedGameRevision).toBe(2);
+    expect(retried.requestId).not.toBe(staleRequest.requestId);
+  });
+
+  it.each([
+    new ApiRequestError(503, 'Server unavailable', 'request_in_progress'),
+    new ApiRequestError(500, 'Server unavailable'),
+    new Error('Connection interrupted'),
+  ])('retains and retries the original Start request after uncertain failure %s and active SignalR snapshot', async (failure) => {
+    const completed: GameSnapshot = {
+      roomId: 'room-1', revision: 3, status: 'Active', createdAt: '2026-11-17T00:00:00Z',
+      characters: [],
+      combat: {
+        active: true, round: 1, currentActorParticipantId: 'opponent:0', participants: [],
+        lastExchange: null, pending: { role: 'observer', status: 'awaiting_response' },
+      },
+    };
+    const api = {
+      getCombatEncounters: vi.fn().mockResolvedValue([{ encounterId: 'warehouse-ambush', label: 'Warehouse Ambush' }]),
+      startCombat: vi.fn()
+        .mockRejectedValueOnce(failure)
+        .mockResolvedValueOnce(completed),
+      getGame: vi.fn(),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 2, status: 'Open', revision: 1,
+      players: [{ playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true }],
+      aiConfiguration: null,
+    };
+    const initial: GameSnapshot = {
+      roomId: 'room-1', revision: 1, status: 'Active', createdAt: '2026-11-17T00:00:00Z',
+      characters: [{ characterId: 'host-character', ownerPlayerId: 'host', name: 'Investigator', checkValues: {}, health: null }],
+      combat: null,
+    };
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'host', gameSnapshot: initial, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'host-token', room },
+    });
+    await flushPromises();
+    await wrapper.get('[data-testid="combat-encounter"]').setValue('warehouse-ambush');
+    await wrapper.get('[data-testid="select-investigator-host-character"]').setValue(true);
+    await wrapper.get('[data-testid="combat-start"]').trigger('click');
+    await flushPromises();
+    const originalRequest = vi.mocked(api.startCombat).mock.calls[0][2];
+
+    await wrapper.setProps({ gameSnapshot: completed });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="combat-start-retry"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="combat-start-retry"]').trigger('click');
+    await flushPromises();
+
+    expect(vi.mocked(api.startCombat).mock.calls[1][2]).toEqual(originalRequest);
+    expect(originalRequest).toMatchObject({ expectedGameRevision: 1, encounterId: 'warehouse-ambush', characterIds: ['host-character'] });
+    expect(wrapper.emitted('gameSnapshot')?.at(-1)?.[0]).toEqual(completed);
+  });
+
+  it('clears pending Start retry on terminal 500 consistency failure and refreshes on 410 recovery expiry', async () => {
+    const refreshed: GameSnapshot = {
+      roomId: 'room-1', revision: 3, status: 'Active', createdAt: '2026-11-25T00:00:00Z',
+      characters: [{ characterId: 'host-character', ownerPlayerId: 'host', name: 'Investigator', checkValues: {}, health: null }],
+      combat: null,
+    };
+    const api = {
+      getCombatEncounters: vi.fn().mockResolvedValue([{ encounterId: 'warehouse-ambush', label: 'Warehouse Ambush' }]),
+      startCombat: vi.fn()
+        .mockRejectedValueOnce(new ApiRequestError(500, 'Server unavailable', 'combat_consistency_failure'))
+        .mockRejectedValueOnce(new ApiRequestError(410, 'Request failed')),
+      getGame: vi.fn().mockResolvedValue(refreshed),
+    } as unknown as RoomsApi;
+    const room = {
+      roomId: 'room-1', inviteCode: 'NIGHT-42', hostPlayerId: 'host', maxPlayers: 1, status: 'Open', revision: 1,
+      players: [{ playerId: 'host', nickname: 'Host', isHost: true, isReady: true, isConnected: true }],
+      aiConfiguration: null,
+    };
+    const initial: GameSnapshot = {
+      ...refreshed,
+      revision: 1,
+    };
+    const wrapper = mount(LobbyView, {
+      props: { currentPlayerId: 'host', gameSnapshot: initial, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'host-token', room },
+    });
+    await flushPromises();
+    await wrapper.get('[data-testid="combat-encounter"]').setValue('warehouse-ambush');
+    await wrapper.get('[data-testid="select-investigator-host-character"]').setValue(true);
+
+    await wrapper.get('[data-testid="combat-start"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="combat-start-retry"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain('Server unavailable');
+
+    await wrapper.get('[data-testid="combat-start"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="combat-start-retry"]').exists()).toBe(false);
+    expect(api.getGame).toHaveBeenCalledWith('room-1', 'host-token');
+    expect(wrapper.text()).toContain('Start recovery expired; review the current game state.');
   });
 
   it('renders only safe combat damage facts without damage authority controls', () => {

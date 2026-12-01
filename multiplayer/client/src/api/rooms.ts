@@ -1,5 +1,6 @@
 import type {
   AiConnectionTestResult,
+  CombatEncounterPickerItem,
   CreateRoomRequest,
   GameCheckResult,
   GameSnapshot,
@@ -15,6 +16,7 @@ import type {
   RoomSnapshot,
   ResolveCheckRequest,
   SetReadyRequest,
+  StartCombatRequest,
   UpdateRoomAiConfigurationRequest,
 } from '../contracts/rooms';
 import { ApiClient } from './client';
@@ -133,6 +135,20 @@ export class RoomsApi {
 
   passCombatTurn(roomId: string, token: string, request: PlayerCombatPassRequest): Promise<GameSnapshot> {
     return this.client.request(`/api/rooms/${roomId}/game/combat/pass`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+  }
+
+  getCombatEncounters(roomId: string, token: string): Promise<CombatEncounterPickerItem[]> {
+    return this.client.request(`/api/rooms/${roomId}/game/combat/encounters`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  }
+
+  startCombat(roomId: string, token: string, request: StartCombatRequest): Promise<GameSnapshot> {
+    return this.client.request(`/api/rooms/${roomId}/game/combat/start`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(request),

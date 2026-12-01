@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import type { GameSnapshot, PlayerSnapshot, RoomSnapshot } from '../contracts/rooms';
+import { ref, toRefs, watch } from 'vue';
+import type { GameSnapshot, PlayerSnapshot, RoomSnapshot, StartCombatRequest } from '../contracts/rooms';
 import type { RoomConnectionStatus } from '../realtime/roomConnection';
 import { RoomsApi } from '../api/rooms';
 import HostAiConfigPanel from './HostAiConfigPanel.vue';
 import { ApiRequestError, safeApiMessage } from '../api/client';
 
-defineProps<{
+const props = defineProps<{
   room: RoomSnapshot;
   gameSnapshot: GameSnapshot | null;
   currentPlayerId: string;
@@ -16,6 +16,7 @@ defineProps<{
   api: RoomsApi;
   token: string;
 }>();
+const { room, gameSnapshot, currentPlayerId, api, token } = toRefs(props);
 
 const emit = defineEmits<{
   ready: [];
@@ -24,9 +25,39 @@ const emit = defineEmits<{
   gameSnapshot: [snapshot: GameSnapshot];
 }>();
 
+const DEFAULT_INVESTIGATOR_CHECK_VALUES: Readonly<Record<string, number>> = {
+  spotHidden: 60,
+  dex: 60,
+  fighting_brawl: 50,
+  dodge: 30,
+  str: 55,
+  siz: 55,
+};
+
 const gameBusy = ref(false);
 const gameError = ref('');
 const selectedTargetParticipantId = ref('');
+const combatEncounters = ref<Array<{ encounterId: string; label: string }>>([]);
+const selectedEncounterId = ref('');
+const selectedInvestigatorIds = ref<string[]>([]);
+const pendingStartRequest = ref<StartCombatRequest | null>(null);
+
+watch(
+  () => `${room.value.roomId}|${room.value.hostPlayerId === currentPlayerId.value}|${gameSnapshot.value ? 'ready' : 'waiting'}|${gameSnapshot.value?.combat?.active ? 'active' : 'inactive'}`,
+  async (key) => {
+    const [roomId, host, ready, active] = key.split('|');
+    if (host !== 'true' || ready !== 'ready' || active === 'active') return;
+    combatEncounters.value = [];
+    selectedEncounterId.value = '';
+    selectedInvestigatorIds.value = [];
+    try {
+      combatEncounters.value = await api.value.getCombatEncounters(roomId, token.value);
+    } catch (error) {
+      gameError.value = safeApiMessage(error);
+    }
+  },
+  { immediate: true },
+);
 
 function playerLabel(player: PlayerSnapshot): string {
   return player.isHost ? `${player.nickname} · HOST` : player.nickname;
@@ -34,6 +65,77 @@ function playerLabel(player: PlayerSnapshot): string {
 
 function isOwnCharacter(character: GameSnapshot['characters'][number], currentPlayerId: string): boolean {
   return character.ownerPlayerId === currentPlayerId;
+}
+
+function toggleInvestigator(characterId: string, selected: boolean): void {
+  if (selected) {
+    if (!selectedInvestigatorIds.value.includes(characterId) && selectedInvestigatorIds.value.length < 15) {
+      selectedInvestigatorIds.value = [...selectedInvestigatorIds.value, characterId];
+    }
+    return;
+  }
+
+  selectedInvestigatorIds.value = selectedInvestigatorIds.value.filter((id) => id !== characterId);
+}
+
+function investigatorOwnerLabel(characterId: string): string {
+  const character = gameSnapshot.value?.characters.find((entry) => entry.characterId === characterId);
+  return room.value.players.find((player) => player.playerId === character?.ownerPlayerId)?.nickname ?? 'Unknown player';
+}
+
+function startCombat(): Promise<void> {
+  let request = pendingStartRequest.value;
+  if (!request) {
+    if (!gameSnapshot.value || !selectedEncounterId.value || selectedInvestigatorIds.value.length === 0) {
+      return Promise.resolve();
+    }
+
+    request = {
+      expectedGameRevision: gameSnapshot.value.revision,
+      requestId: crypto.randomUUID(),
+      encounterId: selectedEncounterId.value,
+      characterIds: [...selectedInvestigatorIds.value],
+    };
+    pendingStartRequest.value = request;
+  }
+
+  gameBusy.value = true;
+  gameError.value = '';
+  return api.value.startCombat(room.value.roomId, token.value, request)
+    .then((snapshot) => {
+      pendingStartRequest.value = null;
+      emit('gameSnapshot', snapshot);
+    })
+    .catch(async (error: unknown) => {
+      if (error instanceof ApiRequestError && error.status === 409 && error.serverCode === 'stale_game_revision') {
+        pendingStartRequest.value = null;
+        try {
+          emit('gameSnapshot', await api.value.getGame(room.value.roomId, token.value));
+          gameError.value = 'Game changed; review the current state and choose again.';
+        } catch (refreshError) {
+          gameError.value = safeApiMessage(refreshError);
+        }
+      } else if (error instanceof ApiRequestError && error.status === 410) {
+        pendingStartRequest.value = null;
+        try {
+          emit('gameSnapshot', await api.value.getGame(room.value.roomId, token.value));
+          gameError.value = 'Start recovery expired; review the current game state.';
+        } catch (refreshError) {
+          gameError.value = safeApiMessage(refreshError);
+        }
+      } else {
+        if (error instanceof ApiRequestError && (
+          [400, 401, 403, 404, 409, 410].includes(error.status)
+          || (error.status === 500 && error.serverCode === 'combat_consistency_failure')
+        )) {
+          pendingStartRequest.value = null;
+        }
+        gameError.value = safeApiMessage(error);
+      }
+    })
+    .finally(() => {
+      gameBusy.value = false;
+    });
 }
 
 function combatParticipantLabel(snapshot: GameSnapshot, participantId: string | null): string {
@@ -48,7 +150,7 @@ async function initializeGame(props: { room: RoomSnapshot; api: RoomsApi; token:
       characters: props.room.players.map((player) => ({
         playerId: player.playerId,
         name: `${player.nickname} Character`,
-        checkValues: { spotHidden: 60 },
+        checkValues: { ...DEFAULT_INVESTIGATOR_CHECK_VALUES },
         health: { currentHp: 12, maxHp: 12, con: 60 },
       })),
     });
@@ -177,6 +279,51 @@ function respondToCombat(props: { room: RoomSnapshot; api: RoomsApi; token: stri
             <p v-else class="muted-copy character-note">Other players' checks are resolved from their own views.</p>
           </li>
         </ul>
+        <section
+          v-if="room.hostPlayerId === currentPlayerId && (!gameSnapshot.combat?.active || pendingStartRequest)"
+          class="combat-start"
+          data-testid="combat-start-panel"
+        >
+          <template v-if="pendingStartRequest">
+            <p class="card-kicker">START REQUEST RECOVERY</p>
+            <p class="muted-copy">Retry the same request to confirm its result.</p>
+            <button
+              class="primary-button"
+              data-testid="combat-start-retry"
+              :disabled="gameBusy"
+              type="button"
+              @click="startCombat"
+            >Retry Start</button>
+          </template>
+          <template v-else>
+            <p class="card-kicker">START COMBAT</p>
+            <label for="combat-encounter">Encounter</label>
+            <select id="combat-encounter" v-model="selectedEncounterId" data-testid="combat-encounter" :disabled="gameBusy || combatEncounters.length === 0">
+              <option disabled value="">Choose encounter</option>
+              <option v-for="encounter in combatEncounters" :key="encounter.encounterId" :value="encounter.encounterId">{{ encounter.label }}</option>
+            </select>
+            <fieldset :disabled="gameBusy || !selectedEncounterId">
+              <legend>Investigators</legend>
+              <label v-for="character in gameSnapshot.characters" :key="character.characterId" class="investigator-choice">
+                <input
+                  type="checkbox"
+                  :data-testid="`select-investigator-${character.characterId}`"
+                  :checked="selectedInvestigatorIds.includes(character.characterId)"
+                  :disabled="(!selectedInvestigatorIds.includes(character.characterId) && selectedInvestigatorIds.length >= 15) || character.health?.dead"
+                  @change="toggleInvestigator(character.characterId, ($event.target as HTMLInputElement).checked)"
+                >
+                {{ character.name }} · {{ investigatorOwnerLabel(character.characterId) }}
+              </label>
+            </fieldset>
+            <button
+              class="primary-button"
+              data-testid="combat-start"
+              :disabled="gameBusy || !selectedEncounterId || selectedInvestigatorIds.length === 0"
+              type="button"
+              @click="startCombat"
+            >Start Combat</button>
+          </template>
+        </section>
         <p v-if="gameSnapshot.lastCheck" class="last-check" data-testid="last-check">Last check: {{ gameSnapshot.lastCheck.checkKey }} · {{ gameSnapshot.lastCheck.successLevel }} · {{ gameSnapshot.lastCheck.passed ? 'PASS' : 'FAIL' }} · roll {{ gameSnapshot.lastCheck.roll }}</p>
         <section v-if="gameSnapshot.combat" class="combat-status" data-testid="combat-status">
           <p class="card-kicker">COMBAT {{ gameSnapshot.combat.active ? 'ACTIVE' : 'INACTIVE' }}</p>

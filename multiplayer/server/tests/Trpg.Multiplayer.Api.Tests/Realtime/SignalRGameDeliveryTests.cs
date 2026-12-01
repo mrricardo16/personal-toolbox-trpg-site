@@ -58,6 +58,138 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     }
 
     [Fact]
+    public async Task CombatStart_NonParticipatingHostReceivesIdenticalObserverProjectionAcrossHttpSignalRAndReconnect()
+    {
+        var room = await CreateRoomAsync("Host", 4);
+        var member = await JoinRoomAsync(room.InviteCode, "Member");
+        var observer = await JoinRoomAsync(room.InviteCode, "Observer");
+        var uiStats = new Dictionary<string, int>
+        {
+            ["spotHidden"] = 60,
+            ["dex"] = 60,
+            ["fighting_brawl"] = 50,
+            ["dodge"] = 30,
+            ["str"] = 55,
+            ["siz"] = 55
+        };
+        using var initResponse = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/initialize",
+            room.PlayerSessionToken,
+            new
+            {
+                characters = new[]
+                {
+                    new { playerId = room.PlayerId, name = "Host Character", checkValues = uiStats, health = new { currentHp = 12, maxHp = 12, con = 60 } },
+                    new { playerId = member.PlayerId, name = "Member Character", checkValues = uiStats, health = new { currentHp = 12, maxHp = 12, con = 60 } }
+                }
+            });
+        Assert.Equal(HttpStatusCode.Created, initResponse.StatusCode);
+        var initialized = Assert.IsType<GameSnapshot>(await initResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+        var memberCharacterId = initialized.Characters.Single(character => character.OwnerPlayerId == member.PlayerId).CharacterId;
+
+        var hostLiveConnection = new HubConnectionBuilder()
+            .WithUrl(new Uri(factory.Server.BaseAddress, "/hubs/room"), options =>
+            {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => factory.Server.CreateHandler();
+            })
+            .Build();
+        connections.Add(hostLiveConnection);
+        var liveHostSnapshots = new ConcurrentQueue<GameSnapshot>();
+        var liveRev3 = NewCompletion<GameSnapshot>();
+        hostLiveConnection.On<GameSnapshot>("GameSnapshot", snapshot =>
+        {
+            liveHostSnapshots.Enqueue(snapshot);
+            if (snapshot.Revision == 3)
+            {
+                liveRev3.TrySetResult(snapshot);
+            }
+        });
+        await hostLiveConnection.StartAsync();
+        await hostLiveConnection.InvokeAsync<RoomSnapshot>("AttachSession", room.PlayerSessionToken);
+
+        var observerLiveConnection = new HubConnectionBuilder()
+            .WithUrl(new Uri(factory.Server.BaseAddress, "/hubs/room"), options =>
+            {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => factory.Server.CreateHandler();
+            })
+            .Build();
+        connections.Add(observerLiveConnection);
+        var observerRev3 = NewCompletion<GameSnapshot>();
+        observerLiveConnection.On<GameSnapshot>("GameSnapshot", snapshot =>
+        {
+            if (snapshot.Revision == 3)
+            {
+                observerRev3.TrySetResult(snapshot);
+            }
+        });
+        await observerLiveConnection.StartAsync();
+        await observerLiveConnection.InvokeAsync<RoomSnapshot>("AttachSession", observer.PlayerSessionToken);
+
+        using var startResponse = await PostAuthorizedAsync(
+            $"/api/rooms/{room.RoomId}/game/combat/start",
+            room.PlayerSessionToken,
+            new
+            {
+                expectedGameRevision = initialized.Revision,
+                requestId = Guid.NewGuid(),
+                encounterId = "warehouse-ambush",
+                characterIds = new[] { memberCharacterId }
+            });
+        Assert.Equal(HttpStatusCode.OK, startResponse.StatusCode);
+        var httpStartSnapshot = Assert.IsType<GameSnapshot>(await startResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+
+        var liveHostSnapshot = await liveRev3.Task.WaitAsync(EventTimeout);
+        var liveObserverSnapshot = await observerRev3.Task.WaitAsync(EventTimeout);
+        Assert.Null(liveObserverSnapshot.Combat);
+
+        // HTTP GET Host snapshot
+        using var getRequest = new HttpRequestMessage(HttpMethod.Get, $"/api/rooms/{room.RoomId}/game");
+        getRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", room.PlayerSessionToken);
+        using var getResponse = await factory.CreateClient().SendAsync(getRequest);
+        Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
+        var httpGetSnapshot = Assert.IsType<GameSnapshot>(await getResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+
+        // Reconnect Host via fresh SignalR connection + AttachSession
+        var hostReconnectConnection = new HubConnectionBuilder()
+            .WithUrl(new Uri(factory.Server.BaseAddress, "/hubs/room"), options =>
+            {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => factory.Server.CreateHandler();
+            })
+            .Build();
+        connections.Add(hostReconnectConnection);
+        var reconnectHostSnapshotTask = NewCompletion<GameSnapshot>();
+        hostReconnectConnection.On<GameSnapshot>("GameSnapshot", snapshot => reconnectHostSnapshotTask.TrySetResult(snapshot));
+        await hostReconnectConnection.StartAsync();
+        await hostReconnectConnection.InvokeAsync<RoomSnapshot>("AttachSession", room.PlayerSessionToken);
+        var reconnectHostSnapshot = await reconnectHostSnapshotTask.Task.WaitAsync(EventTimeout);
+
+        var expectedJson = JsonSerializer.Serialize(httpStartSnapshot);
+        Assert.Equal(expectedJson, JsonSerializer.Serialize(httpGetSnapshot));
+        Assert.Equal(expectedJson, JsonSerializer.Serialize(liveHostSnapshot));
+        Assert.Equal(expectedJson, JsonSerializer.Serialize(reconnectHostSnapshot));
+
+        Assert.Equal(3, httpStartSnapshot.Revision);
+        Assert.Null(httpStartSnapshot.LastCheck);
+        Assert.NotNull(httpStartSnapshot.Combat);
+        Assert.Equal("warehouse-ambush", httpStartSnapshot.Combat!.EncounterId);
+        Assert.NotNull(httpStartSnapshot.Combat.CombatId);
+        Assert.Equal("observer", httpStartSnapshot.Combat.Pending!.Role);
+        Assert.Null(httpStartSnapshot.Combat.ViewerActions);
+        Assert.Null(httpStartSnapshot.Combat.LastExchange);
+        Assert.Null(httpStartSnapshot.Combat.LastDamage);
+        Assert.All(httpStartSnapshot.Combat.Participants, participant =>
+        {
+            Assert.False(participant.ViewerOwned);
+            Assert.Null(participant.Stats);
+        });
+        Assert.Null(httpStartSnapshot.Characters.Single(character => character.CharacterId == memberCharacterId).Health);
+        Assert.Empty(httpStartSnapshot.Characters.Single(character => character.CharacterId == memberCharacterId).CheckValues);
+    }
+
+    [Fact]
     public async Task NpcCombat_PartialPassThenBeginPreCommitFailureRetainsOnlyThePlayerPass()
     {
         var store = new FailingCombatStateStore { RejectNpcBegin = true };
@@ -1757,9 +1889,10 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
     private sealed class CommitTrackingGameRealtimeNotifier(
         IHubContext<RoomHub, IRoomClient> hubContext,
         IGameStateStore states,
-        IPlayerConnectionRegistry connections) : IGameRealtimeNotifier
+        IPlayerConnectionRegistry connections,
+        IRoomStore rooms) : IGameRealtimeNotifier
     {
-        private readonly SignalRGameRealtimeNotifier inner = new(hubContext, states, connections);
+        private readonly SignalRGameRealtimeNotifier inner = new(hubContext, states, connections, rooms);
         private readonly ConcurrentDictionary<long, MultiplayerGameState> committedBeforePublish = new();
         private readonly ConcurrentQueue<long> publishedRevisions = new();
         internal long? FailAfterPublishedRevision { get; set; }

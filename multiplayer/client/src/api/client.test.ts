@@ -151,6 +151,61 @@ describe('RoomsApi', () => {
     expect(JSON.stringify(error)).not.toContain('provider secret body');
   });
 
+  it.each([
+    [503, 'request_in_progress'],
+    [500, 'combat_consistency_failure'],
+  ] as const)('preserves the allowlisted Combat Start response %s %s', async (status, code) => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ code, detail: 'provider secret body' }),
+      { status },
+    ));
+    const api = new ApiClient(fetcher);
+
+    let error: unknown;
+    try {
+      await api.request('/api/rooms/room-1');
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toMatchObject({
+      status,
+      safeCode: 'Server unavailable',
+      serverCode: code,
+    });
+    expect(error).not.toHaveProperty('detail');
+    expect(JSON.stringify(error)).not.toContain('provider secret body');
+  });
+
+  it('fetches combat encounters and posts only the four strict Combat Start fields', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify([{ encounterId: 'warehouse-ambush', label: '仓库伏击' }]), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ revision: 2 }), { status: 200 }));
+    const api = new RoomsApi(new ApiClient(fetcher));
+
+    const encounters = await api.getCombatEncounters('room-1', 'host-token');
+    await api.startCombat('room-1', 'host-token', {
+      expectedGameRevision: 1,
+      requestId: '4f83256b-a7b0-4fe2-95d5-2c4f2bacd953',
+      encounterId: 'warehouse-ambush',
+      characterIds: ['char-1', 'char-2'],
+    });
+
+    expect(encounters).toEqual([{ encounterId: 'warehouse-ambush', label: '仓库伏击' }]);
+    expect(fetcher.mock.calls[0][0]).toBe('/api/rooms/room-1/game/combat/encounters');
+    expect(fetcher.mock.calls[0][1]?.headers).toMatchObject({ Authorization: 'Bearer host-token' });
+    expect(fetcher.mock.calls[1][0]).toBe('/api/rooms/room-1/game/combat/start');
+    expect(fetcher.mock.calls[1][1]?.headers).toMatchObject({ Authorization: 'Bearer host-token' });
+    const body = JSON.parse(String(fetcher.mock.calls[1][1]?.body));
+    expect(Object.keys(body).sort()).toEqual(['characterIds', 'encounterId', 'expectedGameRevision', 'requestId']);
+    expect(body).toEqual({
+      expectedGameRevision: 1,
+      requestId: '4f83256b-a7b0-4fe2-95d5-2c4f2bacd953',
+      encounterId: 'warehouse-ambush',
+      characterIds: ['char-1', 'char-2'],
+    });
+  });
+
   it('drops unapproved structured error values and malformed current revisions', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response(
       JSON.stringify({ code: 'provider_error', currentGameRevision: '9', detail: 'provider secret body' }),

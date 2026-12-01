@@ -122,7 +122,8 @@ public sealed record CombatSession(
     IReadOnlyDictionary<Guid, DyingScheduleState> DyingSchedule,
     DateTimeOffset StartedAt,
     DateTimeOffset? EndedAt,
-    string? EndReason);
+    string? EndReason,
+    string EncounterId = "internal");
 
 public static class CombatSessionState
 {

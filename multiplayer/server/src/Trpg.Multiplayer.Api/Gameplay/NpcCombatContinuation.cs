@@ -159,7 +159,12 @@ internal sealed class CombatContinuationCoordinator(
     private readonly IInternalNpcCombatTurnExecutor executor = executor;
     private readonly NpcCombatTurnDriver driver = driver;
 
-    public async Task<CombatContinuationOutcome> ContinueAsync(MultiplayerGameState entryState)
+    public Task<CombatContinuationOutcome> ContinueAsync(MultiplayerGameState entryState) =>
+        ContinueAsync(entryState, null);
+
+    public async Task<CombatContinuationOutcome> ContinueAsync(
+        MultiplayerGameState entryState,
+        Func<MultiplayerGameState, Task>? checkpoint = null)
     {
         ArgumentNullException.ThrowIfNull(entryState);
 
@@ -216,11 +221,24 @@ internal sealed class CombatContinuationCoordinator(
                     "NPC continuation exceeded its canonical action bound.");
             }
 
-            var result = await executor.BeginNpcOpposedExchangeAsync(new BeginNpcOpposedExchangeCommand(
-                currentState.RoomId,
-                currentState.Revision,
-                decision.NpcParticipantId,
-                decision.TargetParticipantId));
+            GameResult<BeginOpposedExchangeResult> result;
+            try
+            {
+                result = await executor.BeginNpcOpposedExchangeAsync(new BeginNpcOpposedExchangeCommand(
+                    currentState.RoomId,
+                    currentState.Revision,
+                    decision.NpcParticipantId,
+                    decision.TargetParticipantId));
+            }
+            catch (CommittedCombatTransitionException exception)
+            {
+                ValidateBeginResult(
+                    currentState,
+                    session,
+                    decision,
+                    exception.State);
+                throw;
+            }
 
             if (!result.IsSuccess || !result.Changed || result.Value is null)
             {
@@ -230,14 +248,18 @@ internal sealed class CombatContinuationCoordinator(
 
             var previousState = currentState;
             var returnedState = result.Value.State;
-            currentState = returnedState;
-            automaticActions++;
-
             ValidateBeginResult(
                 previousState,
                 session,
                 decision,
                 returnedState);
+
+            currentState = returnedState;
+            automaticActions++;
+            if (checkpoint is not null)
+            {
+                await checkpoint(currentState);
+            }
         }
     }
 

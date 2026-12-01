@@ -216,7 +216,7 @@ public sealed class GameApiTests(WebApplicationFactory<Program> factory)
     }
 
     [Fact]
-    public void CombatIntentRoutes_MapExactlyMeleeAttackRespondAndPass()
+    public void CombatRoutes_MapExactlyFiveAuthorizedRoutesWithCorrectMethods()
     {
         var endpointDataSource = factory.Services.GetRequiredService<EndpointDataSource>();
         var combatEndpoints = endpointDataSource.Endpoints
@@ -232,18 +232,20 @@ public sealed class GameApiTests(WebApplicationFactory<Program> factory)
 
         Assert.Equal(
             [
+                "/api/rooms/{roomId:guid}/game/combat/encounters",
                 "/api/rooms/{roomId:guid}/game/combat/melee-attack",
                 "/api/rooms/{roomId:guid}/game/combat/pass",
-                "/api/rooms/{roomId:guid}/game/combat/respond"
+                "/api/rooms/{roomId:guid}/game/combat/respond",
+                "/api/rooms/{roomId:guid}/game/combat/start"
             ],
             combatRoutes);
         Assert.All(combatEndpoints, endpoint => Assert.Equal(
-            [HttpMethods.Post],
+            [endpoint.RoutePattern.RawText!.EndsWith("/encounters", StringComparison.Ordinal) ? HttpMethods.Get : HttpMethods.Post],
             endpoint.Metadata.GetMetadata<IHttpMethodMetadata>()?.HttpMethods));
     }
 
     [Fact]
-    public async Task CombatIntentRoutes_StartEndDamageAndResolveDamageRemainNotFound()
+    public async Task CombatRoutes_EndDamageAndResolveDamageRemainNotFound()
     {
         var client = factory.CreateClient();
         var roomId = Guid.NewGuid();
@@ -267,6 +269,594 @@ public sealed class GameApiTests(WebApplicationFactory<Program> factory)
             var response = await client.PostAsJsonAsync($"/api/rooms/{roomId}/game/{path}", new { });
             Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         }
+    }
+
+    [Fact]
+    public async Task CombatStart_UsesCatalogAndReturnsSafeHostObserverSnapshotAndSameRequestReplay()
+    {
+        var client = factory.CreateClient();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        var joinedResponse = await client.PostAsJsonAsync(
+            "/api/rooms/join",
+            new { inviteCode = created.InviteCode, nickname = "Member" });
+        var member = Assert.IsType<JoinedResponse>(await joinedResponse.Content.ReadFromJsonAsync<JoinedResponse>());
+        var initialized = await InitializeAsync(created,
+        [
+            new
+            {
+                playerId = created.PlayerId,
+                name = "Host Investigator",
+                checkValues = new Dictionary<string, int>
+                {
+                    ["dex"] = 40, ["fighting_brawl"] = 55, ["dodge"] = 45, ["str"] = 60, ["siz"] = 50
+                },
+                health = new { currentHp = 12, maxHp = 12, con = 60 }
+            },
+            new
+            {
+                playerId = member.PlayerId,
+                name = "Member Investigator",
+                checkValues = new Dictionary<string, int>
+                {
+                    ["dex"] = 60, ["fighting_brawl"] = 55, ["dodge"] = 45, ["str"] = 60, ["siz"] = 50
+                },
+                health = new { currentHp = 12, maxHp = 12, con = 60 }
+            }
+        ]);
+        var initial = Assert.IsType<GameSnapshot>(await initialized.Content.ReadFromJsonAsync<GameSnapshot>());
+        var memberCharacterId = Assert.Single(initial.Characters, character => character.OwnerPlayerId == member.PlayerId).CharacterId;
+
+        var encounters = await SendAuthorizedAsync(
+            HttpMethod.Get,
+            $"/api/rooms/{created.RoomId}/game/combat/encounters",
+            created.PlayerSessionToken,
+            null);
+        Assert.Equal(HttpStatusCode.OK, encounters.StatusCode);
+        var catalogJson = await encounters.Content.ReadAsStringAsync();
+        Assert.Contains("warehouse-ambush", catalogJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("fighting", catalogJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("CurrentHp", catalogJson, StringComparison.OrdinalIgnoreCase);
+
+        var request = new
+        {
+            expectedGameRevision = initial.Revision,
+            requestId = Guid.NewGuid(),
+            encounterId = "warehouse-ambush",
+            characterIds = new[] { memberCharacterId }
+        };
+        var started = await SendAuthorizedAsync(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start",
+            created.PlayerSessionToken,
+            request);
+        Assert.Equal(HttpStatusCode.OK, started.StatusCode);
+        var snapshot = Assert.IsType<GameSnapshot>(await started.Content.ReadFromJsonAsync<GameSnapshot>());
+        Assert.Equal(3, snapshot.Revision);
+        Assert.Null(snapshot.LastCheck);
+        var combat = Assert.IsType<CombatSnapshot>(snapshot.Combat);
+        Assert.Equal("warehouse-ambush", combat.EncounterId);
+        Assert.NotNull(combat.CombatId);
+        Assert.NotNull(combat.Pending);
+        Assert.Equal("observer", combat.Pending.Role);
+        Assert.Null(combat.ViewerActions);
+        Assert.Null(combat.LastExchange);
+        Assert.Null(combat.LastDamage);
+        Assert.All(combat.Participants, participant =>
+        {
+            Assert.False(participant.ViewerOwned);
+            Assert.Null(participant.Stats);
+        });
+        Assert.Null(snapshot.Characters.Single(character => character.CharacterId == memberCharacterId).Health);
+
+        var replay = await SendAuthorizedAsync(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start",
+            created.PlayerSessionToken,
+            request);
+        Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+        var replaySnapshot = Assert.IsType<GameSnapshot>(await replay.Content.ReadFromJsonAsync<GameSnapshot>());
+        Assert.Equal(snapshot.Revision, replaySnapshot.Revision);
+        Assert.Equal(combat.CombatId, replaySnapshot.Combat!.CombatId);
+
+        var changedRequest = new
+        {
+            request.expectedGameRevision,
+            requestId = request.requestId,
+            encounterId = request.encounterId,
+            characterIds = new[] { created.PlayerId }
+        };
+        var conflict = await SendAuthorizedAsync(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start",
+            created.PlayerSessionToken,
+            changedRequest);
+        Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.Equal("request_id_conflict", (await conflict.Content.ReadFromJsonAsync<Dictionary<string, string>>())!["code"]);
+
+        var alreadyActive = await SendAuthorizedAsync(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start",
+            created.PlayerSessionToken,
+            new
+            {
+                expectedGameRevision = snapshot.Revision,
+                requestId = Guid.NewGuid(),
+                encounterId = "warehouse-ambush",
+                characterIds = new[] { memberCharacterId }
+            });
+        Assert.Equal(HttpStatusCode.Conflict, alreadyActive.StatusCode);
+        Assert.Equal("combat_already_active", (await alreadyActive.Content.ReadFromJsonAsync<Dictionary<string, string>>())!["code"]);
+    }
+
+    [Fact]
+    public async Task CombatStart_ActualUiInitializePayload_StartsNpcFirstAndAllowsOwnerResponse()
+    {
+        var client = factory.CreateClient();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        var joinedResponse = await client.PostAsJsonAsync(
+            "/api/rooms/join",
+            new { inviteCode = created.InviteCode, nickname = "Member" });
+        var member = Assert.IsType<JoinedResponse>(await joinedResponse.Content.ReadFromJsonAsync<JoinedResponse>());
+
+        // Exact payload emitted by LobbyView.vue initializeGame (no hidden test-only seeding).
+        var uiDefaultCheckValues = new Dictionary<string, int>
+        {
+            ["spotHidden"] = 60,
+            ["dex"] = 60,
+            ["fighting_brawl"] = 50,
+            ["dodge"] = 30,
+            ["str"] = 55,
+            ["siz"] = 55
+        };
+        var initialized = await InitializeAsync(created,
+        [
+            new
+            {
+                playerId = created.PlayerId,
+                name = "Host Character",
+                checkValues = uiDefaultCheckValues,
+                health = new { currentHp = 12, maxHp = 12, con = 60 }
+            },
+            new
+            {
+                playerId = member.PlayerId,
+                name = "Member Character",
+                checkValues = uiDefaultCheckValues,
+                health = new { currentHp = 12, maxHp = 12, con = 60 }
+            }
+        ]);
+        Assert.Equal(HttpStatusCode.Created, initialized.StatusCode);
+        var initial = Assert.IsType<GameSnapshot>(await initialized.Content.ReadFromJsonAsync<GameSnapshot>());
+        var memberCharacterId = Assert.Single(initial.Characters, character => character.OwnerPlayerId == member.PlayerId).CharacterId;
+
+        var encountersResponse = await SendAuthorizedAsync(
+            HttpMethod.Get,
+            $"/api/rooms/{created.RoomId}/game/combat/encounters",
+            created.PlayerSessionToken,
+            null);
+        Assert.Equal(HttpStatusCode.OK, encountersResponse.StatusCode);
+        var encounters = Assert.IsType<List<CombatEncounterPickerItem>>(
+            await encountersResponse.Content.ReadFromJsonAsync<List<CombatEncounterPickerItem>>());
+        var selectedEncounter = Assert.Single(encounters, item => item.EncounterId == "warehouse-ambush");
+
+        var startResponse = await SendAuthorizedAsync(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start",
+            created.PlayerSessionToken,
+            new
+            {
+                expectedGameRevision = initial.Revision,
+                requestId = Guid.NewGuid(),
+                encounterId = selectedEncounter.EncounterId,
+                characterIds = new[] { memberCharacterId }
+            });
+        Assert.Equal(HttpStatusCode.OK, startResponse.StatusCode);
+        var hostSnapshot = Assert.IsType<GameSnapshot>(await startResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+        Assert.Equal(3, hostSnapshot.Revision);
+        Assert.Equal("warehouse-ambush", hostSnapshot.Combat!.EncounterId);
+        Assert.Equal("opponent:0", hostSnapshot.Combat.CurrentActorParticipantId);
+        Assert.Equal("observer", hostSnapshot.Combat.Pending!.Role);
+        Assert.Null(hostSnapshot.Combat.ViewerActions);
+
+        var hostGetResponse = await SendAuthorizedAsync(
+            HttpMethod.Get,
+            $"/api/rooms/{created.RoomId}/game",
+            created.PlayerSessionToken,
+            null);
+        Assert.Equal(HttpStatusCode.OK, hostGetResponse.StatusCode);
+        var hostGetSnapshot = Assert.IsType<GameSnapshot>(await hostGetResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+        Assert.Equal(hostSnapshot.Revision, hostGetSnapshot.Revision);
+        Assert.Equal(hostSnapshot.Combat.CombatId, hostGetSnapshot.Combat!.CombatId);
+        Assert.Null(hostGetSnapshot.Combat.ViewerActions);
+        Assert.Null(hostGetSnapshot.LastCheck);
+
+        var memberGetResponse = await SendAuthorizedAsync(
+            HttpMethod.Get,
+            $"/api/rooms/{created.RoomId}/game",
+            member.PlayerSessionToken,
+            null);
+        Assert.Equal(HttpStatusCode.OK, memberGetResponse.StatusCode);
+        var memberSnapshot = Assert.IsType<GameSnapshot>(await memberGetResponse.Content.ReadFromJsonAsync<GameSnapshot>());
+        var pendingResponse = Assert.IsType<CombatPendingResponseSnapshot>(memberSnapshot.Combat!.ViewerActions!.PendingResponse);
+        Assert.Contains("dodge", pendingResponse.AvailableResponses);
+
+        // Host has no gameplay bypass over the member's pending response.
+        var hostRespondAttempt = await SendAuthorizedAsync(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/respond",
+            created.PlayerSessionToken,
+            new
+            {
+                expectedGameRevision = memberSnapshot.Revision,
+                exchangeId = pendingResponse.ExchangeId,
+                response = "dodge"
+            });
+        Assert.Equal(HttpStatusCode.Forbidden, hostRespondAttempt.StatusCode);
+        Assert.Equal("defender_not_owned", (await hostRespondAttempt.Content.ReadFromJsonAsync<Dictionary<string, JsonElement>>())!["code"].GetString());
+
+        // Exact owner can resolve the NPC-initiated pending response.
+        var memberRespond = await SendAuthorizedAsync(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/respond",
+            member.PlayerSessionToken,
+            new
+            {
+                expectedGameRevision = memberSnapshot.Revision,
+                exchangeId = pendingResponse.ExchangeId,
+                response = "dodge"
+            });
+        Assert.Equal(HttpStatusCode.OK, memberRespond.StatusCode);
+        var resolvedSnapshot = Assert.IsType<GameSnapshot>(await memberRespond.Content.ReadFromJsonAsync<GameSnapshot>());
+        Assert.True(resolvedSnapshot.Revision > memberSnapshot.Revision);
+    }
+
+    [Fact]
+    public async Task CombatStart_LegacyIncompleteRosterWithoutCombatStats_IsRejectedWithInvalidRoster()
+    {
+        var client = factory.CreateClient();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        var initialized = await InitializeAsync(created,
+        [
+            new
+            {
+                playerId = created.PlayerId,
+                name = "Legacy Character",
+                checkValues = new Dictionary<string, int> { ["spotHidden"] = 60 },
+                health = new { currentHp = 12, maxHp = 12, con = 60 }
+            }
+        ]);
+        Assert.Equal(HttpStatusCode.Created, initialized.StatusCode);
+        var initial = Assert.IsType<GameSnapshot>(await initialized.Content.ReadFromJsonAsync<GameSnapshot>());
+        var characterId = Assert.Single(initial.Characters).CharacterId;
+
+        var startResponse = await SendAuthorizedAsync(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start",
+            created.PlayerSessionToken,
+            new
+            {
+                expectedGameRevision = initial.Revision,
+                requestId = Guid.NewGuid(),
+                encounterId = "warehouse-ambush",
+                characterIds = new[] { characterId }
+            });
+
+        await AssertExactCombatErrorAsync(startResponse, HttpStatusCode.Conflict, "invalid_roster");
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task CombatStart_SameRequestRecoversAfterStartOrBeginPublicationFailure(long failedRevision)
+    {
+        var notifier = new FailOnceGameRealtimeNotifier();
+        using var isolated = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<IGameRealtimeNotifier>();
+            services.AddSingleton<IGameRealtimeNotifier>(notifier);
+        }));
+        var client = isolated.CreateClient();
+        notifier.States = isolated.Services.GetRequiredService<IGameStateStore>();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        var initialized = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/initialize", created.PlayerSessionToken,
+            new
+            {
+                characters = new[]
+                {
+                    new
+                    {
+                        playerId = created.PlayerId,
+                        name = "Host Investigator",
+                        checkValues = new Dictionary<string, int>
+                        {
+                            ["dex"] = 40, ["fighting_brawl"] = 55, ["dodge"] = 45, ["str"] = 60, ["siz"] = 50
+                        },
+                        health = new { currentHp = 12, maxHp = 12, con = 60 }
+                    }
+                }
+            });
+        var initial = Assert.IsType<GameSnapshot>(await initialized.Content.ReadFromJsonAsync<GameSnapshot>());
+        var request = new
+        {
+            expectedGameRevision = initial.Revision,
+            requestId = Guid.NewGuid(),
+            encounterId = "warehouse-ambush",
+            characterIds = initial.Characters.Select(character => character.CharacterId).ToArray()
+        };
+        notifier.FailRevision = failedRevision;
+
+        var first = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start", created.PlayerSessionToken, request);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, first.StatusCode);
+        Assert.Equal("request_in_progress", (await first.Content.ReadFromJsonAsync<Dictionary<string, string>>())!["code"]);
+        var store = isolated.Services.GetRequiredService<IGameStateStore>();
+        Assert.True(store.TryGet(created.RoomId, out var committed));
+        Assert.Equal(failedRevision == 2 ? 2 : 3, committed!.Revision);
+        var combatId = committed.Combat!.CombatId;
+
+        var retry = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start", created.PlayerSessionToken, request);
+
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        var result = Assert.IsType<GameSnapshot>(await retry.Content.ReadFromJsonAsync<GameSnapshot>());
+        Assert.Equal(3, result.Revision);
+        Assert.Equal("warehouse-ambush", result.Combat!.EncounterId);
+        Assert.True(store.TryGet(created.RoomId, out var finalState));
+        Assert.Equal(combatId, finalState!.Combat!.CombatId);
+        Assert.Equal(1, notifier.Failures);
+    }
+
+    [Fact]
+    public async Task CombatStart_SameRequestRetriesNpcBeginAfterPreCommitFailure()
+    {
+        var executor = new FailOnceNpcBeginExecutor();
+        using var isolated = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<IInternalNpcCombatTurnExecutor>();
+            services.AddSingleton<IInternalNpcCombatTurnExecutor>(provider =>
+            {
+                executor.Inner = provider.GetRequiredService<GameCoordinator>();
+                return executor;
+            });
+        }));
+        var client = isolated.CreateClient();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        var initialized = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/initialize", created.PlayerSessionToken,
+            new
+            {
+                characters = new[]
+                {
+                    new
+                    {
+                        playerId = created.PlayerId,
+                        name = "Host Investigator",
+                        checkValues = new Dictionary<string, int>
+                        {
+                            ["dex"] = 40, ["fighting_brawl"] = 55, ["dodge"] = 45, ["str"] = 60, ["siz"] = 50
+                        },
+                        health = new { currentHp = 12, maxHp = 12, con = 60 }
+                    }
+                }
+            });
+        var initial = Assert.IsType<GameSnapshot>(await initialized.Content.ReadFromJsonAsync<GameSnapshot>());
+        var request = new
+        {
+            expectedGameRevision = initial.Revision,
+            requestId = Guid.NewGuid(),
+            encounterId = "warehouse-ambush",
+            characterIds = initial.Characters.Select(character => character.CharacterId).ToArray()
+        };
+
+        var first = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start", created.PlayerSessionToken, request);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, first.StatusCode);
+        var store = isolated.Services.GetRequiredService<IGameStateStore>();
+        Assert.True(store.TryGet(created.RoomId, out var afterFirstAttempt));
+        Assert.Equal(2, afterFirstAttempt!.Revision);
+        var combatId = afterFirstAttempt.Combat!.CombatId;
+
+        var retry = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start", created.PlayerSessionToken, request);
+
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        var result = Assert.IsType<GameSnapshot>(await retry.Content.ReadFromJsonAsync<GameSnapshot>());
+        Assert.Equal(3, result.Revision);
+        Assert.True(store.TryGet(created.RoomId, out var finalState));
+        Assert.Equal(combatId, finalState!.Combat!.CombatId);
+        Assert.Equal(2, executor.BeginAttempts);
+    }
+
+    [Fact]
+    public async Task CombatStart_RejectsNonHostBeforeParsingAndStrictlyRejectsUnknownFields()
+    {
+        var client = factory.CreateClient();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        var joined = await client.PostAsJsonAsync(
+            "/api/rooms/join",
+            new { inviteCode = created.InviteCode, nickname = "Member" });
+        var member = Assert.IsType<JoinedResponse>(await joined.Content.ReadFromJsonAsync<JoinedResponse>());
+
+        using var malformedMemberRequest = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start")
+        {
+            Content = new StringContent("{", Encoding.UTF8, "application/json")
+        };
+        malformedMemberRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", member.PlayerSessionToken);
+        using var memberResponse = await client.SendAsync(malformedMemberRequest);
+        Assert.Equal(HttpStatusCode.Forbidden, memberResponse.StatusCode);
+        Assert.Equal("not_host", (await memberResponse.Content.ReadFromJsonAsync<Dictionary<string, string>>())!["code"]);
+
+        using var unknownPropertyRequest = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start")
+        {
+            Content = JsonContent.Create(new
+            {
+                expectedGameRevision = 1,
+                requestId = Guid.NewGuid(),
+                encounterId = "warehouse-ambush",
+                characterIds = new[] { Guid.NewGuid() },
+                opponents = new[] { new { dex = 99, fighting = 99 } }
+            })
+        };
+        unknownPropertyRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", created.PlayerSessionToken);
+        using var hostResponse = await client.SendAsync(unknownPropertyRequest);
+        Assert.Equal(HttpStatusCode.BadRequest, hostResponse.StatusCode);
+        Assert.Equal("invalid_intent", (await hostResponse.Content.ReadFromJsonAsync<Dictionary<string, string>>())!["code"]);
+    }
+
+    [Fact]
+    public async Task CombatStart_CompetingStartsCommitOnlyOneOperation()
+    {
+        var client = factory.CreateClient();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        var initialized = await InitializeAsync(created,
+        [
+            new
+            {
+                playerId = created.PlayerId,
+                name = "Host Investigator",
+                checkValues = new Dictionary<string, int>
+                {
+                    ["dex"] = 40, ["fighting_brawl"] = 55, ["dodge"] = 45, ["str"] = 60, ["siz"] = 50
+                },
+                health = new { currentHp = 12, maxHp = 12, con = 60 }
+            }
+        ]);
+        var initial = Assert.IsType<GameSnapshot>(await initialized.Content.ReadFromJsonAsync<GameSnapshot>());
+        var characterId = Assert.Single(initial.Characters).CharacterId;
+        var requests = Enumerable.Range(0, 2).Select(_ => SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start", created.PlayerSessionToken,
+            new
+            {
+                expectedGameRevision = initial.Revision,
+                requestId = Guid.NewGuid(),
+                encounterId = "warehouse-ambush",
+                characterIds = new[] { characterId }
+            })).ToArray();
+
+        var responses = await Task.WhenAll(requests);
+
+        Assert.Single(responses, response => response.StatusCode == HttpStatusCode.OK);
+        var stale = Assert.Single(responses, response => response.StatusCode == HttpStatusCode.Conflict);
+        var error = await stale.Content.ReadFromJsonAsync<Dictionary<string, JsonElement>>();
+        Assert.Equal("stale_game_revision", error!["code"].GetString());
+        Assert.Equal(3, error["currentGameRevision"].GetInt64());
+        Assert.All(responses, response => response.Dispose());
+        var store = factory.Services.GetRequiredService<IGameStateStore>();
+        Assert.True(store.TryGet(created.RoomId, out var state));
+        Assert.Equal(3, state!.Revision);
+    }
+
+    [Fact]
+    public async Task CombatStart_RejectsChunkedBodyOver16KiBBeforeCatalogAccess()
+    {
+        var catalog = new CountingCombatEncounterCatalog(CombatEncounterCatalog.CreateBuiltIn());
+        using var isolated = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<ICombatEncounterCatalog>();
+            services.AddSingleton<ICombatEncounterCatalog>(catalog);
+        }));
+        var client = isolated.CreateClient();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        var body = "{\"expectedGameRevision\":1,\"requestId\":\"30000000-0000-0000-0000-000000000001\",\"encounterId\":\"warehouse-ambush\",\"characterIds\":[\"40000000-0000-0000-0000-000000000004\"]}" + new string(' ', 16_500);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start")
+        {
+            Content = new UnknownLengthJsonContent(body)
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        Assert.Null(request.Content.Headers.ContentLength);
+        request.Headers.TransferEncodingChunked = true;
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", created.PlayerSessionToken);
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("invalid_intent", (await response.Content.ReadFromJsonAsync<Dictionary<string, string>>())!["code"]);
+        Assert.Equal(0, catalog.AccessCount);
+    }
+
+    [Fact]
+    public async Task CombatStart_InvalidNpcBeginResult_ReturnsSafe500AndRepeatDoesNotRetryOrMutate()
+    {
+        var executor = new MalformedNpcBeginExecutor();
+        using var isolated = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<IInternalNpcCombatTurnExecutor>();
+            services.AddSingleton<IInternalNpcCombatTurnExecutor>(provider =>
+            {
+                executor.States = provider.GetRequiredService<IGameStateStore>();
+                return executor;
+            });
+        }));
+        var client = isolated.CreateClient();
+        var created = await ReadCreatedAsync(await client.PostAsJsonAsync(
+            "/api/rooms",
+            new { nickname = "Host", maxPlayers = 2 }));
+        var initialized = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/initialize", created.PlayerSessionToken,
+            new
+            {
+                characters = new[]
+                {
+                    new
+                    {
+                        playerId = created.PlayerId,
+                        name = "Host Investigator",
+                        checkValues = new Dictionary<string, int>
+                        {
+                            ["dex"] = 40, ["fighting_brawl"] = 55, ["dodge"] = 45, ["str"] = 60, ["siz"] = 50
+                        },
+                        health = new { currentHp = 12, maxHp = 12, con = 60 }
+                    }
+                }
+            });
+        var initial = Assert.IsType<GameSnapshot>(await initialized.Content.ReadFromJsonAsync<GameSnapshot>());
+        var request = new
+        {
+            expectedGameRevision = initial.Revision,
+            requestId = Guid.NewGuid(),
+            encounterId = "warehouse-ambush",
+            characterIds = initial.Characters.Select(character => character.CharacterId).ToArray()
+        };
+
+        var first = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start", created.PlayerSessionToken, request);
+        var second = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start", created.PlayerSessionToken, request);
+        var third = await SendAuthorizedAsync(client, HttpMethod.Post,
+            $"/api/rooms/{created.RoomId}/game/combat/start", created.PlayerSessionToken, request);
+
+        await AssertExactCombatErrorAsync(first, HttpStatusCode.InternalServerError, "combat_consistency_failure");
+        await AssertExactCombatErrorAsync(second, HttpStatusCode.InternalServerError, "combat_consistency_failure");
+        await AssertExactCombatErrorAsync(third, HttpStatusCode.InternalServerError, "combat_consistency_failure");
+        Assert.Equal(1, executor.BeginAttempts);
+        var store = isolated.Services.GetRequiredService<IGameStateStore>();
+        Assert.True(store.TryGet(created.RoomId, out var state));
+        Assert.Equal(2, state!.Revision);
     }
 
     [Fact]
@@ -981,6 +1571,49 @@ public sealed class GameApiTests(WebApplicationFactory<Program> factory)
 
         public Task<GameResult<PassCombatTurnResult>> PassNpcCombatTurnAsync(PassNpcCombatTurnCommand command) =>
             Inner.PassNpcCombatTurnAsync(command);
+    }
+
+    private sealed class CountingCombatEncounterCatalog(ICombatEncounterCatalog inner) : ICombatEncounterCatalog
+    {
+        public int AccessCount { get; private set; }
+
+        public IReadOnlyList<CombatEncounterPickerItem> ListForHost()
+        {
+            AccessCount++;
+            return inner.ListForHost();
+        }
+
+        public bool TryGet(string encounterId, out CombatEncounterDefinition? encounter)
+        {
+            AccessCount++;
+            return inner.TryGet(encounterId, out encounter);
+        }
+    }
+
+    private sealed class MalformedNpcBeginExecutor : IInternalNpcCombatTurnExecutor
+    {
+        public IGameStateStore States { get; set; } = null!;
+
+        public int BeginAttempts { get; private set; }
+
+        public Task<GameResult<BeginOpposedExchangeResult>> BeginNpcOpposedExchangeAsync(
+            BeginNpcOpposedExchangeCommand command)
+        {
+            BeginAttempts++;
+            States.TryGet(command.RoomId, out var current);
+            var malformed = new MultiplayerGameState(
+                current!.RoomId,
+                current.Revision + 1,
+                current.Status,
+                current.CreatedAt,
+                current.Characters,
+                current.LastCheck,
+                current.Combat! with { PendingExchange = null });
+            return Task.FromResult(GameResult<BeginOpposedExchangeResult>.Success(new BeginOpposedExchangeResult(malformed)));
+        }
+
+        public Task<GameResult<PassCombatTurnResult>> PassNpcCombatTurnAsync(PassNpcCombatTurnCommand command) =>
+            throw new NotSupportedException();
     }
 
     private sealed class UnknownLengthJsonContent(string value) : HttpContent

@@ -9,7 +9,7 @@ export class ApiRequestError extends Error {
   ) {
     super(safeCode);
     this.name = 'ApiRequestError';
-    if (serverCode === 'stale_game_revision') {
+    if (serverCode === 'stale_game_revision' || serverCode === 'request_in_progress' || serverCode === 'combat_consistency_failure') {
       this.serverCode = serverCode;
     }
     if (typeof currentGameRevision === 'number' && Number.isFinite(currentGameRevision)) {
@@ -17,7 +17,7 @@ export class ApiRequestError extends Error {
     }
   }
 
-  declare public readonly serverCode?: 'stale_game_revision';
+  declare public readonly serverCode?: 'stale_game_revision' | 'request_in_progress' | 'combat_consistency_failure';
   declare public readonly currentGameRevision?: number;
 }
 
@@ -27,7 +27,7 @@ async function readStructuredError(response: Response): Promise<Pick<ApiRequestE
     if (typeof body !== 'object' || body === null) return {};
     const record = body as Record<string, unknown>;
     return {
-      ...(record.code === 'stale_game_revision' ? { serverCode: record.code } : {}),
+      ...(record.code === 'stale_game_revision' || record.code === 'request_in_progress' || record.code === 'combat_consistency_failure' ? { serverCode: record.code } : {}),
       ...(typeof record.currentGameRevision === 'number' && Number.isFinite(record.currentGameRevision) ? { currentGameRevision: record.currentGameRevision } : {}),
     };
   } catch {

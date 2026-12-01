@@ -188,6 +188,20 @@ export interface CombatSnapshot {
   pending: CombatPendingSnapshot | null;
   lastDamage?: CombatDamageSnapshot | null;
   viewerActions?: CombatViewerActionsSnapshot | null;
+  encounterId?: string | null;
+  combatId?: string | null;
+}
+
+export interface CombatEncounterPickerItem {
+  encounterId: string;
+  label: string;
+}
+
+export interface StartCombatRequest {
+  expectedGameRevision: number;
+  requestId: string;
+  encounterId: string;
+  characterIds: string[];
 }
 
 export interface CheckResolvedEvent {

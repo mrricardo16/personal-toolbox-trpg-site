@@ -76,7 +76,7 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
     {
         return await WithRoomLockAsync(roomId, () =>
         {
-            var access = TryGetMember(roomId, viewerPlayerId, out _);
+            var access = TryGetMember(roomId, viewerPlayerId, out var room);
             if (access is not null)
             {
                 return GameResult<GameSnapshot>.Failure(access.Value);
@@ -87,7 +87,9 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
                 return GameResult<GameSnapshot>.Failure(GameErrorCode.GameNotFound);
             }
 
-            return GameResult<GameSnapshot>.Success(GameProjection.Build(state, viewerPlayerId), changed: false);
+            return GameResult<GameSnapshot>.Success(
+                GameProjection.Build(state, viewerPlayerId, room!.HostPlayerId == viewerPlayerId),
+                changed: false);
         });
     }
 
@@ -106,7 +108,11 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
                 return GameResult<CharacterState>.Failure(GameErrorCode.GameNotFound);
             }
 
-            var character = state.Characters.SingleOrDefault(candidate => candidate.CharacterId == characterId);
+            var matchingCharacters = state.Characters
+                .Where(candidate => candidate.CharacterId == characterId)
+                .Take(2)
+                .ToArray();
+            var character = matchingCharacters.Length == 1 ? matchingCharacters[0] : null;
             if (character is null)
             {
                 return GameResult<CharacterState>.Failure(GameErrorCode.CharacterNotFound);
@@ -177,7 +183,14 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             var result = StartCombatCore(command);
             if (result.IsSuccess && result.Changed && realtimeNotifier is not null)
             {
-                await realtimeNotifier.PublishGameSnapshotAsync(command.RoomId);
+                try
+                {
+                    await realtimeNotifier.PublishGameSnapshotAsync(command.RoomId);
+                }
+                catch (Exception exception)
+                {
+                    throw new CommittedCombatTransitionException(result.Value!.State, exception);
+                }
             }
 
             return result;
@@ -205,7 +218,14 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             var result = BeginNpcOpposedExchangeCore(command);
             if (result.IsSuccess && result.Changed && realtimeNotifier is not null)
             {
-                await realtimeNotifier.PublishGameSnapshotAsync(command.RoomId);
+                try
+                {
+                    await realtimeNotifier.PublishGameSnapshotAsync(command.RoomId);
+                }
+                catch (Exception exception)
+                {
+                    throw new CommittedCombatTransitionException(result.Value!.State, exception);
+                }
             }
 
             return result;
@@ -355,7 +375,11 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
                 return GameResult<StartCombatResult>.Failure(GameErrorCode.InvalidParticipant);
             }
 
-            var character = state.Characters.SingleOrDefault(candidate => candidate.CharacterId == characterId);
+            var matchingCharacters = state.Characters
+                .Where(candidate => candidate.CharacterId == characterId)
+                .Take(2)
+                .ToArray();
+            var character = matchingCharacters.Length == 1 ? matchingCharacters[0] : null;
             if (character is null || character.Health.Dead || !room.Players.Any(player => player.PlayerId == character.OwnerPlayerId)
                 || !TryGetCombatStat(character, "dex", out var dex)
                 || !TryGetCombatStat(character, "fighting_brawl", out var fighting)
@@ -442,7 +466,8 @@ public sealed class GameCoordinator : IGameCoordinator, IInternalCombatResolutio
             dyingSchedule,
             DateTimeOffset.UtcNow,
             null,
-            null);
+            null,
+            command.EncounterId);
         var replacement = new MultiplayerGameState(
             state.RoomId,
             state.Revision + 1,

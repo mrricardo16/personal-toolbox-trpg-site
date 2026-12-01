@@ -349,6 +349,80 @@ public sealed class CombatContinuationCoordinatorTests
             constructor.GetParameters().Select(parameter => parameter.ParameterType).ToArray());
     }
 
+    [Fact]
+    public async Task ContinueAsync_DoesNotInvokeCheckpointWhenReturnedBeginStateViolatesInvariants()
+    {
+        var entry = CreateState(active: true, currentParticipantId: "opponent:0", revision: 2);
+        var malformed = CreateState(
+            active: true,
+            currentParticipantId: "opponent:0",
+            pending: null,
+            revision: 3,
+            roomId: entry.RoomId,
+            combatId: entry.Combat!.CombatId);
+        var executor = new RecordingNpcExecutor
+        {
+            BeginResult = GameResult<BeginOpposedExchangeResult>.Success(new BeginOpposedExchangeResult(malformed))
+        };
+        var coordinator = new CombatContinuationCoordinator(executor, new NpcCombatTurnDriver());
+        var checkpointCalls = 0;
+
+        await Assert.ThrowsAsync<NpcCombatContinuationInvariantException>(() =>
+            coordinator.ContinueAsync(entry, _ =>
+            {
+                checkpointCalls++;
+                return Task.CompletedTask;
+            }));
+
+        Assert.Equal(0, checkpointCalls);
+    }
+
+    [Fact]
+    public async Task ContinueAsync_ValidatesCommittedTransitionExceptionStateBeforePropagatingAndSkipsCheckpoint()
+    {
+        var entry = CreateState(active: true, currentParticipantId: "opponent:0", revision: 2);
+        var validCommitted = CreateState(
+            active: true,
+            currentParticipantId: "opponent:0",
+            pending: PendingExchange("opponent:0", "character:human", entry.Revision),
+            revision: 3,
+            roomId: entry.RoomId,
+            combatId: entry.Combat!.CombatId);
+        var validExecutor = new ThrowingCommittedNpcExecutor(validCommitted);
+        var validCoordinator = new CombatContinuationCoordinator(validExecutor, new NpcCombatTurnDriver());
+        var validCheckpoints = 0;
+
+        var thrown = await Assert.ThrowsAsync<CommittedCombatTransitionException>(() =>
+            validCoordinator.ContinueAsync(entry, _ =>
+            {
+                validCheckpoints++;
+                return Task.CompletedTask;
+            }));
+
+        Assert.Same(validCommitted, thrown.State);
+        Assert.Equal(0, validCheckpoints);
+
+        var malformedCommitted = CreateState(
+            active: true,
+            currentParticipantId: "opponent:0",
+            pending: null,
+            revision: 3,
+            roomId: entry.RoomId,
+            combatId: entry.Combat.CombatId);
+        var malformedExecutor = new ThrowingCommittedNpcExecutor(malformedCommitted);
+        var malformedCoordinator = new CombatContinuationCoordinator(malformedExecutor, new NpcCombatTurnDriver());
+        var malformedCheckpoints = 0;
+
+        await Assert.ThrowsAsync<NpcCombatContinuationInvariantException>(() =>
+            malformedCoordinator.ContinueAsync(entry, _ =>
+            {
+                malformedCheckpoints++;
+                return Task.CompletedTask;
+            }));
+
+        Assert.Equal(0, malformedCheckpoints);
+    }
+
     private static MultiplayerGameState CreateState(
         bool active,
         string currentParticipantId,
@@ -546,5 +620,14 @@ public sealed class CombatContinuationCoordinatorTests
             PassCalls++;
             throw new InvalidOperationException("Continuation must not invent an NPC Pass chain.");
         }
+    }
+
+    private sealed class ThrowingCommittedNpcExecutor(MultiplayerGameState committedState) : IInternalNpcCombatTurnExecutor
+    {
+        public Task<GameResult<BeginOpposedExchangeResult>> BeginNpcOpposedExchangeAsync(BeginNpcOpposedExchangeCommand command) =>
+            throw new CommittedCombatTransitionException(committedState, new InvalidOperationException("Injected post-commit publish failure."));
+
+        public Task<GameResult<PassCombatTurnResult>> PassNpcCombatTurnAsync(PassNpcCombatTurnCommand command) =>
+            throw new NotSupportedException();
     }
 }
