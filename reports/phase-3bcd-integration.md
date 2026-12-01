@@ -1,0 +1,12 @@
+# Phase 3B / 3C / 3D parallel integration — 2026-12-01
+
+Base: `29b8a1deb658d82586b7ed0e9fc55697c9cd8d34` (Phase 3A). Independent lane commits: 3B `2c660eb6dd3caf7d74aa583a1a8c79a71485fafa`; 3C `72cc545166c288ecb3ce2193d4bcda489821be62`; 3D `c9497fb3e97087ce64b523916ede6262bf6d1f9f`. All are ancestors of integrated code commit `c28ad234bd6c20925601a027d4d50172d9c0ca01` via two normal non-fast-forward merges, without conflicts. 28 disjoint changed paths at the tested code commit.
+
+- 3B: shared one-way scene travel, cross-scene owner knowledge retention, existing combat/search privacy and recovery boundaries; 604/604 server and 77/77 client tests.
+- 3C: isolated completion gateway and fake-handler tests, 670/670 server tests. Corrected nonexistent SocketsHttpHandler.UseDefaultCredentials property; credentials remain explicitly null. Not registered in runtime. Connection-time DNS/IP enforcement, secure DI registration and caller-side concurrency/context boundaries are mandatory before use.
+- 3D: isolated strict narrative-only proposal validator, 719/719 server tests. Corrected two ambiguous xUnit sequence assertions and JSON whitespace-only classification. No mutation operations, no AI authority and no runtime integration.
+- Parent corrected a nullable sequence assertion warning in 3B without changing route expectations.
+
+Integrated actual execution: server build 0 warnings/errors, 805/805 tests (0 failures/skips), format PASS; client 77/77 and production build PASS. 211 additional server cases relative to 3A, 8 additional client cases. Single Player 37/37 offline scripts + legacy alias, JS syntax 69/69; damage exporter twice (48 cases), LF SHA256 0036133BF2BF1F37CBEF7DC7707832C258DE869870B46C17ADCA748FE905CEE7; formal HTML twice (662681 bytes), LF SHA256 0A635D94CDD7284B35433092C834D92BCAD44961C14E30DBD565AB48B7E14D4D; original raw bytes restored for both. Protected diff count 0. Original 595b 44-file manifest SHA256 CE25D5FDDCCC5418091A06F671D98BBA82A0B97854D765E0713C70CA5C6B8DFD unchanged.
+
+Evidence: %LOCALAPPDATA%/trpg-phase3b-runs/20261201-172337-integrated-regression.txt and 20261201-172409-integrated-protected.txt. See individual lane reports for their executable evidence and authored tests. No credentialed external AI call or manual browser E2E performed. Gateway and validator remain internal building blocks, not a playable AI KP. Runtime integration, public-only prompt context, request scheduling, stale-result checks, safe delivery and UI remain future scope. Remote CI must be verified separately.
