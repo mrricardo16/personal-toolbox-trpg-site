@@ -1,3 +1,4 @@
+using Trpg.Multiplayer.Api.Ai.Runtime;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -109,6 +110,7 @@ public static class GameApi
 
             try
             {
+                ReconcileNarrativeRevisionUnderGate(httpRequest, roomId);
                 await notifier.PublishGameSnapshotAsync(roomId);
             }
             catch (Exception exception)
@@ -198,6 +200,7 @@ public static class GameApi
 
             try
             {
+                ReconcileNarrativeRevisionUnderGate(httpRequest, roomId);
                 await notifier.PublishGameSnapshotAsync(roomId);
             }
             catch (Exception exception)
@@ -503,6 +506,10 @@ public static class GameApi
             {
                 return CombatStartInvariantError(roomId, httpRequest, exception);
             }
+            finally
+            {
+                ReconcileNarrativeRevisionUnderGate(httpRequest, roomId);
+            }
         });
     }
 
@@ -611,8 +618,9 @@ public static class GameApi
             return CombatIntentError(StatusCodes.Status400BadRequest, "invalid_intent");
         }
 
-        return await RunCombatIntentAsync(
+        return await RunCombatIntentWithNarrativeAsync(
             roomId,
+            httpRequest,
             mutationGate,
             loggerFactory,
             () => intents.MeleeAttackAsync(new PlayerMeleeAttackIntent(
@@ -659,8 +667,9 @@ public static class GameApi
             return CombatIntentError(StatusCodes.Status400BadRequest, "invalid_response");
         }
 
-        return await RunCombatIntentAsync(
+        return await RunCombatIntentWithNarrativeAsync(
             roomId,
+            httpRequest,
             mutationGate,
             loggerFactory,
             () => intents.RespondAsync(new PlayerRespondIntent(
@@ -700,8 +709,9 @@ public static class GameApi
             return CombatIntentError(StatusCodes.Status400BadRequest, "invalid_intent");
         }
 
-        return await RunCombatIntentAsync(
+        return await RunCombatIntentWithNarrativeAsync(
             roomId,
+            httpRequest,
             mutationGate,
             loggerFactory,
             () => intents.PassAsync(new PlayerPassIntent(
@@ -710,6 +720,24 @@ public static class GameApi
                 request.ExpectedGameRevision,
                 request.ActorCharacterId)));
     }
+
+    private static Task<IResult> RunCombatIntentWithNarrativeAsync(
+        Guid roomId,
+        HttpRequest httpRequest,
+        RoomMutationDeliveryGate mutationGate,
+        ILoggerFactory loggerFactory,
+        Func<Task<PlayerCombatIntentResult>> invokeIntent) =>
+        RunCombatIntentAsync(roomId, mutationGate, loggerFactory, async () =>
+        {
+            try
+            {
+                return await invokeIntent();
+            }
+            finally
+            {
+                ReconcileNarrativeRevisionUnderGate(httpRequest, roomId);
+            }
+        });
 
     private static async Task<IResult> RunCombatIntentAsync(
         Guid roomId,
@@ -743,6 +771,16 @@ public static class GameApi
                 return CombatInvariantError(roomId, loggerFactory, exception);
             }
         });
+    }
+
+    private static void ReconcileNarrativeRevisionUnderGate(HttpRequest request, Guid roomId)
+    {
+        var services = request.HttpContext.RequestServices;
+        if (services.GetRequiredService<IGameStateStore>().TryGet(roomId, out var state) && state is not null)
+        {
+            services.GetRequiredService<AiNarrativeRuntimeOrchestrator>()
+                .HandleGameRevisionChangedUnderGate(roomId, state.Revision);
+        }
     }
 
     private static IResult CombatInvariantError(
@@ -870,6 +908,7 @@ public static class GameApi
                 return ToError(projection.Error!.Code);
             }
 
+            ReconcileNarrativeRevisionUnderGate(httpRequest, roomId);
             await notifier.PublishGameSnapshotAsync(roomId);
             return Results.Created($"/api/rooms/{roomId}/game", projection.Value);
         });
@@ -939,6 +978,7 @@ public static class GameApi
             }
 
             var check = result.Value!.Snapshot.LastCheck!;
+            ReconcileNarrativeRevisionUnderGate(httpRequest, roomId);
             await notifier.PublishGameSnapshotAsync(roomId);
             await notifier.PublishCheckResolvedAsync(
                 roomId,

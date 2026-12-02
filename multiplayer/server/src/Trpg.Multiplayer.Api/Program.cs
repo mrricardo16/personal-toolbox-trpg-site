@@ -3,16 +3,13 @@ using Trpg.Multiplayer.Api.Rooms;
 using Trpg.Multiplayer.Api.Realtime;
 using Trpg.Multiplayer.Api;
 using Trpg.Multiplayer.Api.Ai;
+using Trpg.Multiplayer.Api.Ai.Transport;
+using Trpg.Multiplayer.Api.Ai.Runtime;
+using Trpg.Multiplayer.Api.Ai.Gateway;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSignalR();
-builder.Services.AddHttpClient(AiConnectionTester.HttpClientName, client =>
-{
-    client.Timeout = AiConnectionTester.ConnectionTimeout;
-}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
-{
-    AllowAutoRedirect = false
-});
+builder.Services.AddSecureAiTransport();
 builder.Services.AddSingleton<IRoomStore, InMemoryRoomStore>();
 builder.Services.AddSingleton<IGameStateStore, InMemoryGameStateStore>();
 builder.Services.AddSingleton<IDiceRoller, SecureDiceRoller>();
@@ -43,11 +40,25 @@ builder.Services.AddSingleton<IPlayerConnectionRegistry, InMemoryPlayerConnectio
 builder.Services.AddSingleton<IRoomRealtimeNotifier, SignalRRoomRealtimeNotifier>();
 builder.Services.AddSingleton<IGameRealtimeNotifier, SignalRGameRealtimeNotifier>();
 
+builder.Services.AddSingleton<NarrativeChangeNotifier>();
+builder.Services.AddSingleton<AiNarrativeRuntimeOrchestrator>(services => new AiNarrativeRuntimeOrchestrator(
+    services.GetRequiredService<IRoomStore>(),
+    services.GetRequiredService<IGameStateStore>(),
+    services.GetRequiredService<RoomMutationDeliveryGate>(),
+    completionExecutor: null,
+    credentials: services.GetRequiredService<IRoomCredentialStore>(),
+    gateway: services.GetRequiredService<IAiCompletionGateway>(),
+    sessions: services.GetRequiredService<IPlayerSessionStore>(),
+    notifier: services.GetRequiredService<NarrativeChangeNotifier>()));
+builder.Services.AddSingleton<IAiNarrativeRuntimeOrchestrator>(services =>
+    services.GetRequiredService<AiNarrativeRuntimeOrchestrator>());
+
 var app = builder.Build();
 
 app.MapGet("/health", () => Results.Json(new { status = "ok" }));
 app.MapRoomEndpoints();
 app.MapGameEndpoints();
+app.MapNarrativeEndpoints();
 app.MapHub<RoomHub>("/hubs/room");
 
 app.Run();

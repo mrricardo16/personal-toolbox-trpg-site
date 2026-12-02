@@ -1,3 +1,4 @@
+using Trpg.Multiplayer.Api.Ai.Runtime;
 using System.Net;
 using Trpg.Multiplayer.Api.Ai;
 using Trpg.Multiplayer.Api.Gameplay;
@@ -169,6 +170,8 @@ public static class RoomApi
             {
                 try
                 {
+                    request.HttpContext.RequestServices.GetRequiredService<AiNarrativeRuntimeOrchestrator>()
+                        .HandleRoomClosedUnderGate(roomId);
                     await games.RemoveAsync(roomId);
                     await notifier.PublishRoomClosedAsync(roomId);
                 }
@@ -281,6 +284,8 @@ public static class RoomApi
             var snapshot = RoomSnapshotMapper.ToSnapshot(result.Value!, inviteCodes);
             if (result.Changed)
             {
+                httpRequest.HttpContext.RequestServices.GetRequiredService<AiNarrativeRuntimeOrchestrator>()
+                    .HandleMembershipChangedUnderGate(roomId);
                 await notifier.PublishRoomSnapshotAsync(snapshot);
             }
 
@@ -319,6 +324,8 @@ public static class RoomApi
             var snapshot = RoomSnapshotMapper.ToSnapshot(result.Value!, inviteCodes);
             if (result.Changed)
             {
+                httpRequest.HttpContext.RequestServices.GetRequiredService<AiNarrativeRuntimeOrchestrator>()
+                    .HandleMembershipChangedUnderGate(roomId);
                 await notifier.PublishRoomSnapshotAsync(snapshot);
             }
 

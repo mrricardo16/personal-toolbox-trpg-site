@@ -23,6 +23,7 @@ const busy = ref(false);
 const errorMessage = ref('');
 const recoveryMessage = ref('');
 const connectionStatus = ref<RoomConnectionStatus>('disconnected');
+const narrativeRefreshKey = ref(0);
 let roomConnection: RoomConnection | null = null;
 
 async function runRequest(action: () => Promise<void>): Promise<void> {
@@ -40,6 +41,7 @@ async function runRequest(action: () => Promise<void>): Promise<void> {
 async function createRoom(request: { nickname: string; maxPlayers: number }): Promise<void> {
   await runRequest(async () => {
     gameSnapshot.value = null;
+    narrativeRefreshKey.value = 0;
     const response = await roomsApi.create(request);
     const nextSession = {
       roomId: response.roomId,
@@ -58,6 +60,7 @@ async function createRoom(request: { nickname: string; maxPlayers: number }): Pr
 async function joinRoom(request: { inviteCode: string; nickname: string }): Promise<void> {
   await runRequest(async () => {
     gameSnapshot.value = null;
+    narrativeRefreshKey.value = 0;
     const response = await roomsApi.join(request);
     const nextSession = {
       roomId: response.room.roomId,
@@ -81,6 +84,7 @@ async function restoreRoom(): Promise<void> {
 
   session.value = stored;
   gameSnapshot.value = null;
+  narrativeRefreshKey.value = 0;
   busy.value = true;
   errorMessage.value = '';
   try {
@@ -129,6 +133,13 @@ async function startRealtime(nextSession: PlayerSession): Promise<void> {
     onCheckResolved: (event: CheckResolvedEvent) => {
       recoveryMessage.value = `Check resolved at game revision ${event.gameRevision}.`;
     },
+    onNarrativeChanged: (event) => {
+      if (session.value?.roomId === nextSession.roomId
+        && session.value.playerSessionToken === nextSession.playerSessionToken
+        && event.roomId === nextSession.roomId) {
+        narrativeRefreshKey.value += 1;
+      }
+    },
     onRoomClosed: () => { void handleRoomClosed(); },
     onStatus: (status) => { connectionStatus.value = status; },
   });
@@ -147,6 +158,7 @@ async function handleRoomClosed(): Promise<void> {
   session.value = null;
   room.value = null;
   gameSnapshot.value = null;
+  narrativeRefreshKey.value = 0;
   recoveryMessage.value = 'Room closed by host.';
   errorMessage.value = '';
 }
@@ -169,6 +181,7 @@ async function leaveRoom(): Promise<void> {
     session.value = null;
     room.value = null;
     gameSnapshot.value = null;
+    narrativeRefreshKey.value = 0;
   });
 }
 
@@ -180,6 +193,6 @@ onBeforeUnmount(() => { void roomConnection?.stop(); });
   <div class="app-frame">
     <div class="topline"><span>TRPG AI HOST ASSISTANT</span><span>PHASE 2B / GAME</span></div>
     <HomeView v-if="!room" :busy="busy" :error-message="errorMessage || recoveryMessage" @create="createRoom" @join="joinRoom" />
-    <LobbyView v-else :room="room" :game-snapshot="gameSnapshot" :current-player-id="session!.playerId" :busy="busy" :error-message="errorMessage" :connection-status="connectionStatus" :api="roomsApi" :token="session!.playerSessionToken" @ready="toggleReady" @leave="leaveRoom" @snapshot="room = $event" @game-snapshot="acceptGameSnapshot" />
+    <LobbyView v-else :room="room" :game-snapshot="gameSnapshot" :current-player-id="session!.playerId" :busy="busy" :error-message="errorMessage" :connection-status="connectionStatus" :narrative-refresh-key="narrativeRefreshKey" :api="roomsApi" :token="session!.playerSessionToken" @ready="toggleReady" @leave="leaveRoom" @snapshot="room = $event" @game-snapshot="acceptGameSnapshot" />
   </div>
 </template>

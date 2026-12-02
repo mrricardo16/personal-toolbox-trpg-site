@@ -9,7 +9,8 @@ internal interface IAiNarrativeRuntimeOrchestrator
 {
     Task<AiNarrativeRuntimeResult<AiNarrativeViewerProjection>> GetProjectionAsync(
         Guid roomId,
-        Guid viewerPlayerId);
+        Guid viewerPlayerId,
+        string? sessionToken = null);
 
     Task<AiNarrativeRuntimeResult<AiNarrativeViewerProjection>> DeclareActionAsync(
         DeclareNarrativeActionCommand command);

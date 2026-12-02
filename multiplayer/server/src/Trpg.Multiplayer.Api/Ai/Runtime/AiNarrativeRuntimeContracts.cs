@@ -270,6 +270,8 @@ internal sealed record DeclareNarrativeActionCommand(
     Guid CharacterId,
     string ActionText)
 {
+    internal string? SessionToken { get; init; }
+
     public override string ToString() =>
         $"DeclareNarrativeActionCommand {{ ExpectedGameRevision = {ExpectedGameRevision}, TextLength = {ActionText?.Length ?? 0}, [REDACTED] }}";
 }
@@ -279,6 +281,8 @@ internal sealed record GenerateNarrativeCommand(
     Guid PlayerId,
     long ExpectedGameRevision)
 {
+    internal string? SessionToken { get; init; }
+
     public override string ToString() =>
         $"GenerateNarrativeCommand {{ ExpectedGameRevision = {ExpectedGameRevision}, [REDACTED] }}";
 }

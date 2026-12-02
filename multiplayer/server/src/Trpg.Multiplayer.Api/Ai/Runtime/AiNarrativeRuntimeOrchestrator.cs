@@ -20,7 +20,11 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
     private readonly IRoomStore _roomStore;
     private readonly IGameStateStore _gameStateStore;
     private readonly RoomMutationDeliveryGate _mutationGate;
-    private readonly IAiNarrativeCompletionExecutor _completionExecutor;
+    private readonly IAiNarrativeCompletionExecutor? _completionExecutor;
+    private readonly IRoomCredentialStore? _credentials;
+    private readonly IAiCompletionGateway? _gateway;
+    private readonly IPlayerSessionStore? _sessions;
+    private readonly NarrativeChangeNotifier? _notifier;
     private readonly IAiNarrativeContextBuilder _contextBuilder;
     private readonly IAiNarrativeBatchScheduler _batchScheduler;
     private readonly IAiNarrativeProposalValidator _proposalValidator;
@@ -33,21 +37,32 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
         IRoomStore roomStore,
         IGameStateStore gameStateStore,
         RoomMutationDeliveryGate mutationGate,
-        IAiNarrativeCompletionExecutor completionExecutor,
+        IAiNarrativeCompletionExecutor? completionExecutor,
         IAiNarrativeContextBuilder? contextBuilder = null,
         IAiNarrativeBatchScheduler? batchScheduler = null,
         IAiNarrativeProposalValidator? proposalValidator = null,
-        AiNarrativeRuntimeOptions? options = null)
+        AiNarrativeRuntimeOptions? options = null,
+        IRoomCredentialStore? credentials = null,
+        IAiCompletionGateway? gateway = null,
+        IPlayerSessionStore? sessions = null,
+        NarrativeChangeNotifier? notifier = null)
     {
         ArgumentNullException.ThrowIfNull(roomStore);
         ArgumentNullException.ThrowIfNull(gameStateStore);
         ArgumentNullException.ThrowIfNull(mutationGate);
-        ArgumentNullException.ThrowIfNull(completionExecutor);
+        if (completionExecutor is null && (credentials is null || gateway is null || sessions is null))
+        {
+            throw new ArgumentException("Production narrative dependencies are required.");
+        }
 
         _roomStore = roomStore;
         _gameStateStore = gameStateStore;
         _mutationGate = mutationGate;
         _completionExecutor = completionExecutor;
+        _credentials = credentials;
+        _gateway = gateway;
+        _sessions = sessions;
+        _notifier = notifier;
         _contextBuilder = contextBuilder ?? AiNarrativeContextBuilder.Instance;
         _batchScheduler = batchScheduler ?? new AiNarrativeBatchScheduler();
         _proposalValidator = proposalValidator ?? AiNarrativeProposalValidator.Instance;
@@ -73,7 +88,8 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
 
     public Task<AiNarrativeRuntimeResult<AiNarrativeViewerProjection>> GetProjectionAsync(
         Guid roomId,
-        Guid viewerPlayerId)
+        Guid viewerPlayerId,
+        string? sessionToken = null)
     {
         if (roomId == Guid.Empty || viewerPlayerId == Guid.Empty)
         {
@@ -81,8 +97,10 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
                 AiNarrativeRuntimeResult<AiNarrativeViewerProjection>.Failure(AiNarrativeRuntimeErrorCode.InvalidRequest));
         }
 
-        return _mutationGate.RunAsync(roomId, () =>
-            Task.FromResult(GetProjectionUnderGate(roomId, viewerPlayerId)));
+        return _mutationGate.RunAsync(roomId, () => Task.FromResult(
+            IsSessionCurrent(roomId, viewerPlayerId, sessionToken)
+                ? GetProjectionUnderGate(roomId, viewerPlayerId)
+                : AiNarrativeRuntimeResult<AiNarrativeViewerProjection>.Failure(AiNarrativeRuntimeErrorCode.NotMember)));
     }
 
     public Task<AiNarrativeRuntimeResult<AiNarrativeViewerProjection>> DeclareActionAsync(
@@ -103,8 +121,22 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
                 AiNarrativeRuntimeResult<AiNarrativeViewerProjection>.Failure(AiNarrativeRuntimeErrorCode.InvalidCharacter));
         }
 
-        return _mutationGate.RunAsync(command.RoomId, () =>
-            Task.FromResult(DeclareActionUnderGate(command)));
+        return _mutationGate.RunAsync(command.RoomId, async () =>
+        {
+            if (!IsSessionCurrent(command.RoomId, command.PlayerId, command.SessionToken))
+            {
+                return AiNarrativeRuntimeResult<AiNarrativeViewerProjection>.Failure(AiNarrativeRuntimeErrorCode.NotMember);
+            }
+
+            var result = DeclareActionUnderGate(command);
+            if (result.IsSuccess && !await PublishChangeAsync(command.RoomId))
+            {
+                return AiNarrativeRuntimeResult<AiNarrativeViewerProjection>.Failure(
+                    AiNarrativeRuntimeErrorCode.ProviderUnavailable, result.CurrentGameRevision);
+            }
+
+            return result;
+        });
     }
 
     public async Task<AiNarrativeRuntimeResult<AiNarrativeGenerateOutcome>> GenerateAsync(
@@ -119,8 +151,21 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
             return AiNarrativeRuntimeResult<AiNarrativeGenerateOutcome>.Failure(AiNarrativeRuntimeErrorCode.InvalidRequest);
         }
 
-        var beginResult = await _mutationGate.RunAsync(command.RoomId, () =>
-            Task.FromResult(BeginGenerationUnderGate(command, cancellationToken)));
+        var beginResult = await _mutationGate.RunAsync(command.RoomId, async () =>
+        {
+            if (!IsSessionCurrent(command.RoomId, command.PlayerId, command.SessionToken))
+            {
+                return BeginGenerationResult.Fail(AiNarrativeRuntimeErrorCode.NotMember);
+            }
+
+            var begin = BeginGenerationUnderGate(command, cancellationToken);
+            if (begin.CanExecute)
+            {
+                await PublishChangeAsync(command.RoomId);
+            }
+
+            return begin;
+        });
         if (!beginResult.CanExecute || beginResult.Prepared is null)
         {
             return beginResult.ImmediateFailure!;
@@ -135,10 +180,10 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
 
             try
             {
-                completionResult = await _completionExecutor.ExecuteAsync(
-                    command.RoomId,
-                    prepared.Context,
-                    prepared.LinkedCts.Token);
+                completionResult = _completionExecutor is not null
+                    ? await _completionExecutor.ExecuteAsync(command.RoomId, prepared.Context, prepared.LinkedCts.Token)
+                    : await _gateway!.CompleteAsync(prepared.Configuration!, prepared.Credential!,
+                        prepared.Context.CompletionRequest, prepared.LinkedCts.Token);
             }
             catch (OperationCanceledException)
             {
@@ -161,15 +206,18 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
                         prepared.Token.BaseRevision));
             }
 
-            return await _mutationGate.RunAsync(command.RoomId, () =>
-                Task.FromResult(CompleteGenerationUnderGate(
-                    command,
-                    prepared,
-                    completionResult,
-                    proposalResult,
-                    executionCancelled,
-                    executionThrew,
-                    cancellationToken)));
+            return await _mutationGate.RunAsync(command.RoomId, async () =>
+            {
+                var result = CompleteGenerationUnderGate(command, prepared, completionResult, proposalResult,
+                    executionCancelled, executionThrew, cancellationToken);
+                if (!await PublishChangeAsync(command.RoomId) && result.IsSuccess)
+                {
+                    return AiNarrativeRuntimeResult<AiNarrativeGenerateOutcome>.Failure(
+                        AiNarrativeRuntimeErrorCode.ProviderUnavailable, result.CurrentGameRevision);
+                }
+
+                return result;
+            });
         }
         finally
         {
@@ -433,6 +481,19 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
             return BeginGenerationResult.Fail(preCheckError.Value, gameState.Revision);
         }
 
+        string? credential = null;
+        if (_completionExecutor is null &&
+            (room.AiConfiguration is not { CredentialPresent: true } ||
+             !_credentials!.TryGet(command.RoomId, out credential) || string.IsNullOrWhiteSpace(credential)))
+        {
+            return BeginGenerationResult.Fail(AiNarrativeRuntimeErrorCode.ProviderUnavailable, gameState.Revision);
+        }
+
+        if (callerCancellationToken.IsCancellationRequested)
+        {
+            return BeginGenerationResult.Fail(AiNarrativeRuntimeErrorCode.RequestCancelled, gameState.Revision);
+        }
+
         if (!_globalConcurrencyGate.Wait(0))
         {
             return BeginGenerationResult.Fail(AiNarrativeRuntimeErrorCode.GlobalCapacityReached, gameState.Revision);
@@ -509,6 +570,7 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
                 contextResult.Context,
                 gameState,
                 room.AiConfiguration,
+                credential,
                 timeoutCts,
                 linkedCts));
         }
@@ -653,7 +715,11 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
                     currentGameState.Revision);
             }
 
-            if (!Equals(currentRoom.AiConfiguration, prepared.Configuration))
+            if (!IsSessionCurrent(command.RoomId, command.PlayerId, command.SessionToken) ||
+                !Equals(currentRoom.AiConfiguration, prepared.Configuration) ||
+                (_completionExecutor is null &&
+                 (!_credentials!.TryGet(command.RoomId, out var currentCredential) ||
+                  !string.Equals(currentCredential, prepared.Credential, StringComparison.Ordinal))))
             {
                 _batchScheduler.CancelRequest(token);
                 return AiNarrativeRuntimeResult<AiNarrativeGenerateOutcome>.Failure(
@@ -724,6 +790,14 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
                     currentGameState.Revision);
             }
 
+            if (prepared.Credential is { Length: > 0 } secret &&
+                proposalResult.Proposal.Narrative.Contains(secret, StringComparison.Ordinal))
+            {
+                _batchScheduler.FailRequest(token, AiRequestFailureReason.ValidationFailed);
+                return AiNarrativeRuntimeResult<AiNarrativeGenerateOutcome>.Failure(
+                    AiNarrativeRuntimeErrorCode.InvalidProposal, currentGameState.Revision);
+            }
+
             var appendResult = roomRuntime.History.TryAppend(
                 proposalResult.Proposal,
                 roomRuntime.History.Sequence,
@@ -778,7 +852,7 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
         }
     }
 
-    private AiNarrativeLifecycleResult HandleMembershipChangedUnderGate(Guid roomId)
+    internal AiNarrativeLifecycleResult HandleMembershipChangedUnderGate(Guid roomId)
     {
         var roomKey = ToCanonicalKey(roomId);
         var roomRuntime = TryGetRoomRuntime(roomId);
@@ -813,7 +887,7 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
             ClearedHistory: false);
     }
 
-    private AiNarrativeLifecycleResult HandleGameRevisionChangedUnderGate(
+    internal AiNarrativeLifecycleResult HandleGameRevisionChangedUnderGate(
         Guid roomId,
         long canonicalGameRevision)
     {
@@ -843,7 +917,7 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
             ClearedHistory: false);
     }
 
-    private AiNarrativeLifecycleResult HandleRoomClosedUnderGate(Guid roomId)
+    internal AiNarrativeLifecycleResult HandleRoomClosedUnderGate(Guid roomId)
     {
         var roomKey = ToCanonicalKey(roomId);
         var roomRuntime = TryGetRoomRuntime(roomId);
@@ -992,7 +1066,7 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
             batchProjection);
     }
 
-    private static AiNarrativeBatchProjection BuildBatchProjection(
+    private AiNarrativeBatchProjection BuildBatchProjection(
         RoomSession room,
         MultiplayerGameState gameState,
         Guid viewerPlayerId,
@@ -1050,7 +1124,9 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
 
             var canGenerate = sceneReady
                 && room.HostPlayerId == viewerPlayerId
-                && roomRuntime?.PhysicalInFlight is null;
+                && roomRuntime?.PhysicalInFlight is null
+                && (_completionExecutor is not null || (room.AiConfiguration is { CredentialPresent: true }
+                    && _credentials!.Exists(room.RoomId)));
 
             return new AiNarrativeBatchProjection(
                 state: AiNarrativeBatchProjectionStates.Collecting,
@@ -1071,6 +1147,28 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
             hasSubmitted: false,
             canSubmit: canSubmitIdle,
             canGenerate: false);
+    }
+
+    private bool IsSessionCurrent(Guid roomId, Guid playerId, string? token) =>
+        _sessions is null || (!string.IsNullOrWhiteSpace(token) &&
+            _sessions.TryGet(token, out var session) && session is not null &&
+            session.RoomId == roomId && session.PlayerId == playerId);
+
+    private async Task<bool> PublishChangeAsync(Guid roomId)
+    {
+        try
+        {
+            if (_notifier is not null)
+            {
+                await _notifier.PublishAsync(roomId);
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private AiNarrativeRuntimeErrorCode? TryValidateActiveRoomMemberUnderGate(
@@ -1579,8 +1677,12 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
         AiNarrativeContext Context,
         MultiplayerGameState CanonicalState,
         RoomAiConfiguration? Configuration,
+        string? Credential,
         CancellationTokenSource TimeoutCts,
-        CancellationTokenSource LinkedCts);
+        CancellationTokenSource LinkedCts)
+    {
+        public override string ToString() => "PreparedGeneration [REDACTED]";
+    }
 
     private sealed record BeginGenerationResult(
         bool CanExecute,
