@@ -230,7 +230,8 @@ public sealed record InvestigationAttemptResultSnapshot(
     int Roll,
     string SuccessLevel,
     bool Passed,
-    long GameRevision);
+    long GameRevision,
+    string? ActionLabel = null);
 
 public sealed record InvestigationClueSnapshot(
     string ClueId,
@@ -249,7 +250,8 @@ public sealed record InvestigationSnapshot(
     IReadOnlyList<InvestigationActionSnapshot> AvailableActions,
     InvestigationAttemptResultSnapshot? LastAttempt,
     IReadOnlyList<InvestigationClueSnapshot> DiscoveredClues,
-    IReadOnlyList<InvestigationExitSnapshot>? AvailableExits = null);
+    IReadOnlyList<InvestigationExitSnapshot>? AvailableExits = null,
+    string? SceneLabel = null);
 
 public sealed record ApplyDamageCommand(
     Guid RoomId,

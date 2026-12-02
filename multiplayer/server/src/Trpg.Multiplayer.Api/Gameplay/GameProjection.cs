@@ -129,7 +129,10 @@ public static class GameProjection
                 latestAttempt.Check.Roll,
                 latestAttempt.Check.SuccessLevel,
                 latestAttempt.Check.Passed,
-                latestAttempt.GameRevision)
+                latestAttempt.GameRevision,
+                latestAttempt.ActionId == InvestigationDefinition.SearchDeskActionId
+                    ? InvestigationDefinition.SearchDeskActionLabel
+                    : InvestigationDefinition.SearchCratesActionLabel)
             : null;
 
         var discoveredClueArray = viewerAttempts
@@ -153,7 +156,8 @@ public static class GameProjection
             availableActions,
             lastAttempt,
             discoveredClues,
-            availableExits);
+            availableExits,
+            currentScene.SceneId == InvestigationDefinition.SceneId ? "仓库办公室" : "装卸区");
     }
 
     private static bool IsHostObserver(CombatSession? session, Guid viewerPlayerId, bool isHost) =>

@@ -39,15 +39,15 @@ const safeStatusMessage = computed<string | null>(() => {
 
   switch (props.status) {
     case 'unavailable':
-      return 'AI Keeper narration is currently unavailable.';
+      return 'AI 守秘人叙事暂不可用。';
     case 'stale':
-      return 'Narration was skipped because the room state changed.';
+      return '房间状态已变化，本次叙事已取消。';
     case 'rejected':
-      return 'Narration could not be displayed because the response was rejected.';
+      return '模型响应未通过校验，无法显示叙事。';
     case 'failed':
-      return 'Narration could not be completed. Try again later.';
+      return '叙事未能完成，请稍后重试。';
     default:
-      return 'Narration is temporarily unavailable.';
+      return '叙事暂不可用。';
   }
 });
 
@@ -65,15 +65,15 @@ const statusRole = computed(() =>
   >
     <div class="section-heading">
       <div>
-        <p class="card-kicker">PUBLIC NARRATION</p>
-        <h2 :id="headingId">AI Keeper narration</h2>
+        <p class="card-kicker">公开叙事</p>
+        <h2 :id="headingId">AI 守秘人叙事</h2>
       </div>
       <span
         v-if="snapshot"
         class="revision-stamp"
         data-testid="ai-narrative-sequence"
       >
-        SEQ {{ snapshot.sequence }}
+        序号 {{ snapshot.sequence }}
       </span>
     </div>
 
@@ -84,7 +84,7 @@ const statusRole = computed(() =>
       aria-live="polite"
       data-testid="ai-narrative-pending"
     >
-      Keeper narration is being prepared...
+      守秘人正在生成叙事……
     </p>
 
     <p
@@ -101,13 +101,13 @@ const statusRole = computed(() =>
       class="muted-copy narrative-empty"
       data-testid="ai-narrative-empty"
     >
-      No public Keeper narration yet.
+      尚无公开叙事。
     </p>
 
     <ol
       v-else
       class="narrative-list"
-      aria-label="Public Keeper narration entries"
+      aria-label="公开叙事记录"
       data-testid="ai-narrative-list"
     >
       <li
@@ -118,7 +118,7 @@ const statusRole = computed(() =>
       >
         <div class="narrative-meta">
           <span class="narrative-seq">#{{ entry.sequence }}</span>
-          <span class="narrative-rev">Rev {{ entry.baseRevision }}</span>
+          <span class="narrative-rev">游戏版本 {{ entry.baseRevision }}</span>
         </div>
         <p
           class="narrative-text"

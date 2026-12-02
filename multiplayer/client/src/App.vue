@@ -49,7 +49,7 @@ async function createRoom(request: { nickname: string; maxPlayers: number }): Pr
       playerSessionToken: response.playerSessionToken,
     };
     if (!savePlayerSession(nextSession)) {
-      recoveryMessage.value = 'Session is available in this tab, but browser storage is unavailable.';
+      recoveryMessage.value = '当前标签页可以继续使用，但浏览器存储不可用。';
     }
     session.value = nextSession;
     room.value = response.room;
@@ -68,7 +68,7 @@ async function joinRoom(request: { inviteCode: string; nickname: string }): Prom
       playerSessionToken: response.playerSessionToken,
     };
     if (!savePlayerSession(nextSession)) {
-      recoveryMessage.value = 'Session is available in this tab, but browser storage is unavailable.';
+      recoveryMessage.value = '当前标签页可以继续使用，但浏览器存储不可用。';
     }
     session.value = nextSession;
     room.value = response.room;
@@ -90,16 +90,16 @@ async function restoreRoom(): Promise<void> {
   try {
     room.value = await roomsApi.getSnapshot(stored.roomId, stored.playerSessionToken);
     await restoreGameSnapshot(stored);
-    recoveryMessage.value = 'Session restored from this tab.';
+    recoveryMessage.value = '已恢复当前标签页的会话。';
     await startRealtime(stored);
   } catch (error) {
     errorMessage.value = safeApiMessage(error);
     if (isTerminalSessionError(error)) {
       clearPlayerSession();
       session.value = null;
-      recoveryMessage.value = 'Saved session is no longer available.';
+      recoveryMessage.value = '保存的会话已失效。';
     } else {
-      recoveryMessage.value = 'Session found. Retry when the server is available.';
+      recoveryMessage.value = '已找到会话，请在服务恢复后重试。';
     }
   } finally {
     busy.value = false;
@@ -131,7 +131,7 @@ async function startRealtime(nextSession: PlayerSession): Promise<void> {
     onSnapshot: (snapshot) => { room.value = snapshot; },
     onGameSnapshot: acceptGameSnapshot,
     onCheckResolved: (event: CheckResolvedEvent) => {
-      recoveryMessage.value = `Check resolved at game revision ${event.gameRevision}.`;
+      recoveryMessage.value = `检定已完成，游戏版本 ${event.gameRevision}。`;
     },
     onNarrativeChanged: (event) => {
       if (session.value?.roomId === nextSession.roomId
@@ -147,7 +147,7 @@ async function startRealtime(nextSession: PlayerSession): Promise<void> {
   try {
     await roomConnection.start(nextSession.playerSessionToken);
   } catch {
-    errorMessage.value = 'Realtime connection failed. You can retry by refreshing the lobby.';
+    errorMessage.value = '实时连接失败，可刷新大厅重试。';
   }
 }
 
@@ -159,7 +159,7 @@ async function handleRoomClosed(): Promise<void> {
   room.value = null;
   gameSnapshot.value = null;
   narrativeRefreshKey.value = 0;
-  recoveryMessage.value = 'Room closed by host.';
+  recoveryMessage.value = '房间已由房主关闭。';
   errorMessage.value = '';
 }
 
@@ -191,7 +191,7 @@ onBeforeUnmount(() => { void roomConnection?.stop(); });
 
 <template>
   <div class="app-frame">
-    <div class="topline"><span>TRPG AI HOST ASSISTANT</span><span>MULTIPLAYER / AI KEEPER</span></div>
+    <div class="topline"><span>TRPG AI 主持人助手</span><span>多人跑团 / AI 守秘人</span></div>
     <HomeView v-if="!room" :busy="busy" :error-message="errorMessage || recoveryMessage" @create="createRoom" @join="joinRoom" />
     <LobbyView v-else :room="room" :game-snapshot="gameSnapshot" :current-player-id="session!.playerId" :busy="busy" :error-message="errorMessage" :connection-status="connectionStatus" :narrative-refresh-key="narrativeRefreshKey" :api="roomsApi" :token="session!.playerSessionToken" @ready="toggleReady" @leave="leaveRoom" @snapshot="room = $event" @game-snapshot="acceptGameSnapshot" />
   </div>

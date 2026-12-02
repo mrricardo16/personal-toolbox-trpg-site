@@ -50,6 +50,6 @@ describe('HostAiConfigPanel', () => {
 
     await wrapper.findAll('button')[1].trigger('click');
     await flushPromises();
-    expect(wrapper.text()).toContain('Connection test already in progress.');
+    expect(wrapper.text()).toContain('连接测试正在进行。');
   });
 });

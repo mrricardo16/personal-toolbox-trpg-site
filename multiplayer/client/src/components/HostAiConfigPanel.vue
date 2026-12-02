@@ -39,16 +39,16 @@ function applyProviderPreset(): void {
 
 function connectionResultMessage(result: AiConnectionTestResult): string {
   if (result.success) {
-    return result.latencyMs == null ? 'Connection accepted by provider.' : `Connection accepted · ${result.latencyMs} ms`;
+    return result.latencyMs == null ? '模型服务连接成功。' : `连接成功 · ${result.latencyMs} ms`;
   }
 
   switch (result.code) {
-    case 'TEST_BUSY': return 'Connection test already in progress.';
-    case 'ENDPOINT_REJECTED': return 'Endpoint was rejected by server security policy.';
-    case 'CREDENTIAL_MISSING': return 'Save a credential before testing the connection.';
-    case 'PROVIDER_UNAUTHORIZED': return 'Provider rejected the credential.';
-    case 'TIMEOUT': return 'Provider connection timed out.';
-    default: return result.code ? `Connection test failed: ${result.code}` : 'Connection test failed.';
+    case 'TEST_BUSY': return '连接测试正在进行。';
+    case 'ENDPOINT_REJECTED': return '接口地址不符合服务端安全策略。';
+    case 'CREDENTIAL_MISSING': return '请先保存 API 密钥再测试连接。';
+    case 'PROVIDER_UNAUTHORIZED': return '模型服务拒绝了该密钥。';
+    case 'TIMEOUT': return '模型服务连接超时。';
+    default: return result.code ? `连接测试失败：${result.code}` : '连接测试失败。';
   }
 }
 
@@ -56,7 +56,7 @@ async function saveConfiguration(): Promise<void> {
   errorMessage.value = '';
   resultMessage.value = '';
   if (!provider.value.trim() || !endpoint.value.trim() || !model.value.trim()) {
-    errorMessage.value = 'Provider, endpoint, and model are required.';
+    errorMessage.value = '请填写服务商、接口地址和模型。';
     return;
   }
 
@@ -71,7 +71,7 @@ async function saveConfiguration(): Promise<void> {
     });
     submitted = true;
     emit('snapshot', await props.api.getSnapshot(props.roomId, props.token));
-    resultMessage.value = 'AI configuration saved.';
+    resultMessage.value = 'AI 配置已保存。';
   } catch (error) {
     errorMessage.value = safeApiMessage(error);
     submitted = true;
@@ -89,7 +89,7 @@ async function removeCredential(): Promise<void> {
   try {
     await props.api.removeCredential(props.roomId, props.token);
     emit('snapshot', await props.api.getSnapshot(props.roomId, props.token));
-    resultMessage.value = 'API key removed.';
+    resultMessage.value = 'API 密钥已移除。';
   } catch (error) {
     errorMessage.value = safeApiMessage(error);
   } finally {
@@ -114,19 +114,19 @@ async function testConnection(): Promise<void> {
 
 <template>
   <section class="card ai-card">
-    <div class="section-heading"><div><p class="card-kicker">HOST CONTROL</p><h2>AI configuration</h2></div><span class="credential-state">Credential configured: <strong>{{ configuration?.credentialPresent ? 'YES' : 'NO' }}</strong></span></div>
+    <div class="section-heading"><div><p class="card-kicker">房主设置</p><h2>AI 模型配置</h2></div><span class="credential-state">密钥配置： <strong>{{ configuration?.credentialPresent ? '已配置' : '未配置' }}</strong></span></div>
     <div class="ai-form-grid">
-      <div><label for="ai-provider">Provider</label><select id="ai-provider" v-model="provider" @change="applyProviderPreset"><option value="deepseek">DeepSeek</option><option value="openai-compatible">OpenAI-compatible</option></select></div>
-      <div><label for="ai-model">Model</label><input id="ai-model" v-model="model" autocomplete="off" /></div>
+      <div><label for="ai-provider">服务商</label><select id="ai-provider" v-model="provider" @change="applyProviderPreset"><option value="deepseek">DeepSeek</option><option value="openai-compatible">兼容 OpenAI</option></select></div>
+      <div><label for="ai-model">模型</label><input id="ai-model" v-model="model" autocomplete="off" /></div>
     </div>
-    <label for="ai-endpoint">Endpoint</label>
+    <label for="ai-endpoint">接口地址</label>
     <input id="ai-endpoint" v-model="endpoint" autocomplete="url" spellcheck="false" />
-    <label for="ai-key">API key <span class="label-note">never saved in this browser</span></label>
-    <input id="ai-key" v-model="apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="Enter a key to set or replace it" />
+    <label for="ai-key">API 密钥 <span class="label-note">不会保存在浏览器中</span></label>
+    <input id="ai-key" v-model="apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="输入新密钥或替换现有密钥" />
     <div class="ai-actions">
-      <button class="primary-button" :disabled="busy" type="button" @click="saveConfiguration">Save configuration <span>↗</span></button>
-      <button class="secondary-button" :disabled="testBusy" type="button" @click="testConnection">Test connection <span>→</span></button>
-      <button class="quiet-button" :disabled="busy" type="button" @click="removeCredential">Remove API key</button>
+      <button class="primary-button" :disabled="busy" type="button" @click="saveConfiguration">保存配置 <span>↗</span></button>
+      <button class="secondary-button" :disabled="testBusy" type="button" @click="testConnection">测试连接 <span>→</span></button>
+      <button class="quiet-button" :disabled="busy" type="button" @click="removeCredential">移除 API 密钥</button>
     </div>
     <p v-if="resultMessage" class="success-banner" role="status">{{ resultMessage }}</p>
     <p v-if="errorMessage" class="error-banner" role="alert">{{ errorMessage }}</p>

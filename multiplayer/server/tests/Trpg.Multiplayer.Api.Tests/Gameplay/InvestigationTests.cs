@@ -61,20 +61,21 @@ public sealed class InvestigationTests(WebApplicationFactory<Program> factory)
         Assert.True(ownerSnapshot.Investigation.LastAttempt.Passed);
         var clue = Assert.Single(ownerSnapshot.Investigation.DiscoveredClues);
         Assert.Equal("shipping-note", clue.ClueId);
-        Assert.Equal("A shipment note points to a late-night delivery.", clue.Text);
+        Assert.Equal("一张运输单据指向一次深夜送货。", clue.Text);
         Assert.Equal(attempt.Check.CheckId, clue.SourceCheckId);
 
         var otherProjection = GameProjection.Build(canonical, fixture.MemberBId, isHost: false);
         Assert.NotNull(otherProjection.Investigation);
         var otherAction = Assert.Single(otherProjection.Investigation!.AvailableActions);
         Assert.Equal("search-desk", otherAction.ActionId);
-        Assert.Equal("Search the desk", otherAction.Label);
+        Assert.Equal("搜索办公桌", otherAction.Label);
         Assert.Equal(fixture.CharBId, otherAction.CharacterId);
         Assert.Null(otherProjection.Investigation.LastAttempt);
         Assert.Empty(otherProjection.Investigation.DiscoveredClues);
         var otherJson = JsonSerializer.Serialize(otherProjection, WebJsonOptions);
         Assert.DoesNotContain("shipping-note", otherJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("late-night delivery", otherJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("深夜送货").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(otherJson), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(attempt.Check.CheckId.ToString(), otherJson, StringComparison.OrdinalIgnoreCase);
 
         var hostProjection = GameProjection.Build(canonical, fixture.HostId, isHost: true);
@@ -82,6 +83,7 @@ public sealed class InvestigationTests(WebApplicationFactory<Program> factory)
         var hostJson = JsonSerializer.Serialize(hostProjection, WebJsonOptions);
         Assert.DoesNotContain("shipping-note", hostJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("late-night delivery", hostJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("深夜送货").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(hostJson), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(attempt.Check.CheckId.ToString(), hostJson, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -110,6 +112,7 @@ public sealed class InvestigationTests(WebApplicationFactory<Program> factory)
         Assert.DoesNotContain("clueId", failedJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("shipping-note", failedJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("late-night delivery", failedJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("深夜送货").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(failedJson), StringComparison.OrdinalIgnoreCase);
 
         var duplicate = await ((IInternalInvestigationCoordinator)fixture.Coordinator).SearchAsync(
             new InvestigationSearchCommand(
@@ -539,6 +542,7 @@ public sealed class InvestigationTests(WebApplicationFactory<Program> factory)
         var memberBJson = await memberBGet.Content.ReadAsStringAsync();
         Assert.DoesNotContain("shipping-note", memberBJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("late-night delivery", memberBJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("深夜送货").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(memberBJson), StringComparison.OrdinalIgnoreCase);
 
         var hostGet = await SendAuthorizedAsync(client, HttpMethod.Get, $"/api/rooms/{room1.RoomId}/game", room1.PlayerSessionToken, null);
         var hostSnapshot = Assert.IsType<GameSnapshot>(await hostGet.Content.ReadFromJsonAsync<GameSnapshot>());

@@ -109,6 +109,7 @@ export interface InvestigationActionSnapshot {
 }
 
 export interface InvestigationAttemptResultSnapshot {
+  actionLabel?: string | null;
   actionId: string;
   checkId: string;
   characterId: string;
@@ -135,6 +136,7 @@ export interface InvestigationExitSnapshot {
 }
 
 export interface InvestigationSnapshot {
+  sceneLabel?: string | null;
   sceneId: string;
   availableActions: InvestigationActionSnapshot[];
   lastAttempt: InvestigationAttemptResultSnapshot | null;

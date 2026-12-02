@@ -1,3 +1,4 @@
+import { displayLabel } from '../i18n/zhCN';
 export type FetchLike = typeof fetch;
 
 export type StructuredServerCode =
@@ -74,14 +75,14 @@ async function readStructuredError(response: Response): Promise<Pick<ApiRequestE
 
 export function safeApiMessage(error: unknown): string {
   if (error instanceof ApiRequestError) {
-    return error.safeCode;
+    return displayLabel(error.safeCode);
   }
 
   if (error instanceof TypeError) {
-    return 'Network error';
+    return '网络连接失败';
   }
 
-  return 'Request failed';
+  return '请求失败';
 }
 
 export function isTerminalSessionError(error: unknown): boolean {

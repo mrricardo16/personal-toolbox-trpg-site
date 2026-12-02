@@ -60,7 +60,7 @@ public sealed class InvestigationSceneTests(WebApplicationFactory<Program> facto
         Assert.Empty(travel.Snapshot.Investigation.AvailableExits!);
         var scene2Action = Assert.Single(travel.Snapshot.Investigation.AvailableActions);
         Assert.Equal("search-crates", scene2Action.ActionId);
-        Assert.Equal("Search the crates", scene2Action.Label);
+        Assert.Equal("搜索货箱", scene2Action.Label);
         Assert.Equal(fixture.CharAId, scene2Action.CharacterId);
         Assert.NotNull(travel.Snapshot.Investigation.LastAttempt);
         Assert.Equal("search-desk", travel.Snapshot.Investigation.LastAttempt!.ActionId);
@@ -84,6 +84,7 @@ public sealed class InvestigationSceneTests(WebApplicationFactory<Program> facto
         var memberBJson = JsonSerializer.Serialize(memberBAfterTravel, WebJsonOptions);
         Assert.DoesNotContain("shipping-note", memberBJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("late-night delivery", memberBJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("深夜送货").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(memberBJson), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(check1Id.ToString(), memberBJson, StringComparison.OrdinalIgnoreCase);
 
         var hostAfterTravel = GameProjection.Build(afterTravel, fixture.HostId, isHost: true);
@@ -120,8 +121,8 @@ public sealed class InvestigationSceneTests(WebApplicationFactory<Program> facto
         Assert.Equal("shipping-note", clues[0].ClueId);
         Assert.Equal(check1Id, clues[0].SourceCheckId);
         Assert.Equal("crate-marking", clues[1].ClueId);
-        Assert.Equal("Crate Marking", clues[1].Title);
-        Assert.Equal("A crate bears a chalk mark identifying the next shipment.", clues[1].Text);
+        Assert.Equal("货箱标记", clues[1].Title);
+        Assert.Equal("一个货箱上有粉笔标记，指明下一批货物。", clues[1].Text);
         Assert.Equal(lastAttempt.CheckId, clues[1].SourceCheckId);
 
         // Other owner and Host stay isolated after second search.
@@ -133,6 +134,7 @@ public sealed class InvestigationSceneTests(WebApplicationFactory<Program> facto
         Assert.DoesNotContain("shipping-note", memberBJson2, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("crate-marking", memberBJson2, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("chalk mark", memberBJson2, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("粉笔标记").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(memberBJson2), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(lastAttempt.CheckId.ToString(), memberBJson2, StringComparison.OrdinalIgnoreCase);
 
         var hostAfterSearch2 = GameProjection.Build(afterSearch2!, fixture.HostId, isHost: true);
@@ -140,6 +142,7 @@ public sealed class InvestigationSceneTests(WebApplicationFactory<Program> facto
         var hostJson2 = JsonSerializer.Serialize(hostAfterSearch2, WebJsonOptions);
         Assert.DoesNotContain("crate-marking", hostJson2, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("chalk mark", hostJson2, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("粉笔标记").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(hostJson2), StringComparison.OrdinalIgnoreCase);
 
         // New-revision duplicate travel and duplicate second-scene search rejected pre-RNG.
         var dupTravel = await coordinator.TravelAsync(

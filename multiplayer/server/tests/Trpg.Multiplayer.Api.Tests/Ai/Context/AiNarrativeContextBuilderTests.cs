@@ -101,11 +101,11 @@ public sealed class AiNarrativeContextBuilderTests
         var publicScene = root.GetProperty("publicScene");
         AssertExactObjectPropertyNames(publicScene, "sceneId", "publicActionLabel", "publicExits");
         Assert.Equal("warehouse-office", publicScene.GetProperty("sceneId").GetString());
-        Assert.Equal("Search the desk", publicScene.GetProperty("publicActionLabel").GetString());
+        Assert.Equal("搜索办公桌", publicScene.GetProperty("publicActionLabel").GetString());
         var exits = publicScene.GetProperty("publicExits");
         Assert.Equal(1, exits.GetArrayLength());
         AssertExactObjectPropertyNames(exits[0], "label", "destinationSceneId");
-        Assert.Equal("Move to Loading Bay", exits[0].GetProperty("label").GetString());
+        Assert.Equal("前往装卸区", exits[0].GetProperty("label").GetString());
         Assert.Equal("loading-bay", exits[0].GetProperty("destinationSceneId").GetString());
 
         var publicDeclarations = root.GetProperty("publicDeclarations");
@@ -261,16 +261,16 @@ public sealed class AiNarrativeContextBuilderTests
         using var officeDoc = JsonDocument.Parse(officeUserJson);
         var officeScene = officeDoc.RootElement.GetProperty("publicScene");
         Assert.Equal("warehouse-office", officeScene.GetProperty("sceneId").GetString());
-        Assert.Equal("Search the desk", officeScene.GetProperty("publicActionLabel").GetString());
+        Assert.Equal("搜索办公桌", officeScene.GetProperty("publicActionLabel").GetString());
         var officeExits = officeScene.GetProperty("publicExits");
         Assert.Equal(1, officeExits.GetArrayLength());
-        Assert.Equal("Move to Loading Bay", officeExits[0].GetProperty("label").GetString());
+        Assert.Equal("前往装卸区", officeExits[0].GetProperty("label").GetString());
         Assert.Equal("loading-bay", officeExits[0].GetProperty("destinationSceneId").GetString());
 
         using var bayDoc = JsonDocument.Parse(loadingBayUserJson);
         var bayScene = bayDoc.RootElement.GetProperty("publicScene");
         Assert.Equal("loading-bay", bayScene.GetProperty("sceneId").GetString());
-        Assert.Equal("Search the crates", bayScene.GetProperty("publicActionLabel").GetString());
+        Assert.Equal("搜索货箱", bayScene.GetProperty("publicActionLabel").GetString());
         Assert.Equal(0, bayScene.GetProperty("publicExits").GetArrayLength());
 
         string[] hiddenLoadingBaySentinels =
@@ -282,8 +282,8 @@ public sealed class AiNarrativeContextBuilderTests
             InvestigationDefinition.CrateMarkingClueTitle,
             InvestigationDefinition.CrateMarkingClueText,
             InvestigationDefinition.ShippingNoteClueId,
-            "Search the desk",
-            "Move to Loading Bay"
+            "搜索办公桌",
+            "前往装卸区"
         ];
 
         foreach (var sentinel in hiddenLoadingBaySentinels)
@@ -310,6 +310,7 @@ public sealed class AiNarrativeContextBuilderTests
         Assert.Contains(AiNarrativeProposalProtocol.RequestIdField, systemPrompt, StringComparison.Ordinal);
         Assert.Contains(AiNarrativeProposalProtocol.BaseRevisionField, systemPrompt, StringComparison.Ordinal);
         Assert.Contains(AiNarrativeProposalProtocol.NarrativeField, systemPrompt, StringComparison.Ordinal);
+        Assert.Contains("Simplified Chinese (zh-CN)", systemPrompt, StringComparison.Ordinal);
         Assert.Contains("code fences", systemPrompt, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("tools", systemPrompt, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("mutations", systemPrompt, StringComparison.OrdinalIgnoreCase);

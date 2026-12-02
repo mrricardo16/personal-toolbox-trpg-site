@@ -24,7 +24,7 @@ describe('lobby views', () => {
   it('validates create and join forms before emitting requests', async () => {
     const wrapper = mount(HomeView, { props: { busy: false, errorMessage: '' } });
     await wrapper.get('form').trigger('submit');
-    expect(wrapper.text()).toContain('Enter a nickname');
+    expect(wrapper.text()).toContain('请输入昵称');
     expect(wrapper.emitted('create')).toBeUndefined();
 
     await wrapper.get('#create-nickname').setValue('Host');
@@ -52,8 +52,8 @@ describe('lobby views', () => {
     });
 
     expect(wrapper.text()).toContain('NIGHT-42');
-    expect(wrapper.text()).toContain('Host · HOST');
-    expect(wrapper.text()).toContain('Close room');
+    expect(wrapper.text()).toContain('Host · 房主');
+    expect(wrapper.text()).toContain('关闭房间');
   });
 
   it('does not render host AI controls for a member', () => {
@@ -75,7 +75,7 @@ describe('lobby views', () => {
       },
     });
 
-    expect(wrapper.text()).not.toContain('AI configuration');
+    expect(wrapper.text()).not.toContain('AI 模型配置');
   });
 
   it('shows only the own check action and sends the minimal check intent', async () => {
@@ -112,7 +112,7 @@ describe('lobby views', () => {
     });
 
     expect(wrapper.findAll('[data-testid="check-spotHidden"]')).toHaveLength(1);
-    expect(wrapper.text()).toContain('Other players\' checks are resolved from their own views.');
+    expect(wrapper.text()).toContain('其他玩家需在自己的界面执行检定。');
     await wrapper.get('[data-testid="check-spotHidden"]').trigger('click');
     await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -121,7 +121,7 @@ describe('lobby views', () => {
     });
     const result = await resolveCheck.mock.results[0].value as { snapshot: GameSnapshot };
     await wrapper.setProps({ gameSnapshot: result.snapshot });
-    expect(wrapper.get('[data-testid="last-check"]').text()).toContain('regular');
+    expect(wrapper.get('[data-testid="last-check"]').text()).toContain('普通成功');
   });
 
   it('renders only server-projected health and never creates a damage control', () => {
@@ -136,8 +136,8 @@ describe('lobby views', () => {
       },
     });
 
-    expect(wrapper.get('[data-testid="character-health"]').text()).toContain('HP 7 / 12 · MAJOR WOUND');
-    expect(wrapper.findAll('button').map(button => button.text()).join(' ')).not.toMatch(/damage|heal|kill/i);
+    expect(wrapper.get('[data-testid="character-health"]').text()).toContain('生命值 7 / 12 · 重伤');
+    expect(wrapper.findAll('button').map(button => button.text()).join(' ')).not.toMatch(/damage|heal|kill|伤害|治疗|击杀/i);
   });
 
   it('renders exact read-only stabilized, dying, dead, and unconscious labels from server snapshots', () => {
@@ -161,14 +161,14 @@ describe('lobby views', () => {
     });
 
     const characterItems = wrapper.findAll('.character-list > li');
-    expect(characterItems[0].text()).toContain('HP 7 / 12 · STABILIZED');
-    expect(characterItems[1].text()).toContain('HP 0 / 12 · MAJOR WOUND · UNCONSCIOUS · DYING');
-    expect(characterItems[2].text()).toContain('HP 0 / 12 · MAJOR WOUND · DEAD');
-    expect(characterItems[3].text()).toContain('HP 7 / 12 · MAJOR WOUND · UNCONSCIOUS');
-    expect(characterItems[4].text()).toContain('Health details are private to the character owner.');
-    expect(characterItems[4].text()).not.toMatch(/STABILIZED|DYING|DEAD|UNCONSCIOUS/);
+    expect(characterItems[0].text()).toContain('生命值 7 / 12 · 伤势稳定');
+    expect(characterItems[1].text()).toContain('生命值 0 / 12 · 重伤 · 昏迷 · 濒死');
+    expect(characterItems[2].text()).toContain('生命值 0 / 12 · 重伤 · 死亡');
+    expect(characterItems[3].text()).toContain('生命值 7 / 12 · 重伤 · 昏迷');
+    expect(characterItems[4].text()).toContain('生命值详情仅角色所属玩家可见。');
+    expect(characterItems[4].text()).not.toMatch(/STABILIZED|DYING|DEAD|UNCONSCIOUS|伤势稳定|濒死|死亡|昏迷/);
 
-    const forbiddenActions = /First Aid|Dying Round|Stabilize|Heal|Medicine|Damage|Kill/i;
+    const forbiddenActions = /First Aid|Dying Round|Stabilize|Heal|Medicine|Damage|Kill|急救|濒死回合|稳定伤势|治疗|医学|伤害|击杀/i;
     const buttonText = wrapper.findAll('button').map((button) => button.text()).join(' ');
     expect(buttonText).not.toMatch(forbiddenActions);
     expect(Object.keys(api).join(' ')).not.toMatch(forbiddenActions);
@@ -197,15 +197,15 @@ describe('lobby views', () => {
       },
     });
 
-    expect(wrapper.text()).toContain('COMBAT ACTIVE');
-    expect(wrapper.text()).toContain('ROUND 2');
-    expect(wrapper.text()).toContain('CURRENT Host');
-    expect(wrapper.text()).toContain('ORDER Host → Cultist');
-    expect(wrapper.text()).toContain('LAST attacker_hits · Host · PENDING');
-    expect(wrapper.text()).toContain('WAITING attacker · awaiting_response');
-    expect(wrapper.get('[data-testid="combat-target"]').text()).toContain('Cultist');
-    expect(wrapper.get('[data-testid="combat-attack"]').text()).toBe('Attack');
-    expect(wrapper.get('[data-testid="combat-pass"]').text()).toBe('Pass');
+    expect(wrapper.text()).toContain('战斗 · 进行中');
+    expect(wrapper.text()).toContain('回合 2');
+    expect(wrapper.text()).toContain('当前行动者 Host');
+    expect(wrapper.text()).toContain('行动顺序 Host → 邪教徒');
+    expect(wrapper.text()).toContain('最近对抗 攻击方命中 · Host · 待结算');
+    expect(wrapper.text()).toContain('等待 攻击方 · 等待回应');
+    expect(wrapper.get('[data-testid="combat-target"]').text()).toContain('邪教徒');
+    expect(wrapper.get('[data-testid="combat-attack"]').text()).toBe('攻击');
+    expect(wrapper.get('[data-testid="combat-pass"]').text()).toBe('跳过');
     expect(wrapper.findAll('[data-testid^="combat-response-"]')).toHaveLength(0);
   });
 
@@ -221,8 +221,8 @@ describe('lobby views', () => {
       },
     });
 
-    expect(wrapper.get('[data-testid="combat-response-dodge"]').text()).toBe('Dodge');
-    expect(wrapper.get('[data-testid="combat-response-fight_back"]').text()).toBe('Fight Back');
+    expect(wrapper.get('[data-testid="combat-response-dodge"]').text()).toBe('闪避');
+    expect(wrapper.get('[data-testid="combat-response-fight_back"]').text()).toBe('反击');
     expect(wrapper.find('[data-testid="combat-attack"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="combat-pass"]').exists()).toBe(false);
   });
@@ -274,7 +274,7 @@ describe('lobby views', () => {
     expect(getGame).toHaveBeenCalledTimes(1);
     expect(meleeAttack).toHaveBeenCalledTimes(1);
     expect(wrapper.emitted('gameSnapshot')).toEqual([[{ roomId: 'room-1', revision: 5, status: 'Active', createdAt: '2026-08-17T00:00:00Z', characters: [], lastCheck: null }]]);
-    expect(wrapper.text()).toContain('Combat changed; choose again');
+    expect(wrapper.text()).toContain('战斗状态已变化，请重新选择');
   });
 
   it('does not submit a locally selected target after a newer snapshot removes it from projected eligibility', async () => {
@@ -364,7 +364,7 @@ describe('lobby views', () => {
       props: { currentPlayerId: 'host', gameSnapshot: null, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'host-token', room },
     });
 
-    const initButton = wrapper.findAll('button').find((button) => button.text().includes('Initialize check game'));
+    const initButton = wrapper.findAll('button').find((button) => button.text().includes('初始化游戏'));
     expect(initButton).toBeDefined();
     await initButton!.trigger('click');
     await flushPromises();
@@ -373,13 +373,13 @@ describe('lobby views', () => {
       characters: [
         {
           playerId: 'host',
-          name: 'Host Character',
+          name: 'Host 的调查员',
           checkValues: { spotHidden: 60, dex: 60, fighting_brawl: 50, dodge: 30, str: 55, siz: 55 },
           health: { currentHp: 12, maxHp: 12, con: 60 },
         },
         {
           playerId: 'member',
-          name: 'Member Character',
+          name: 'Member 的调查员',
           checkValues: { spotHidden: 60, dex: 60, fighting_brawl: 50, dodge: 30, str: 55, siz: 55 },
           health: { currentHp: 12, maxHp: 12, con: 60 },
         },
@@ -624,13 +624,13 @@ describe('lobby views', () => {
     await wrapper.get('[data-testid="combat-start"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-testid="combat-start-retry"]').exists()).toBe(false);
-    expect(wrapper.text()).toContain('Server unavailable');
+    expect(wrapper.text()).toContain('服务暂不可用');
 
     await wrapper.get('[data-testid="combat-start"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-testid="combat-start-retry"]').exists()).toBe(false);
     expect(api.getGame).toHaveBeenCalledWith('room-1', 'host-token');
-    expect(wrapper.text()).toContain('Start recovery expired; review the current game state.');
+    expect(wrapper.text()).toContain('战斗启动恢复已过期，请查看当前游戏状态。');
   });
 
   it('renders only safe combat damage facts without damage authority controls', () => {
@@ -657,25 +657,25 @@ describe('lobby views', () => {
       },
     });
 
-    expect(wrapper.get('[data-testid="last-damage"]').text()).toContain('Host Character → Cultist · damage_applied · NET 4 · DEFEATED');
-    expect(wrapper.get('[data-testid="character-health"]').text()).toContain('HP 7 / 12');
-    expect(wrapper.get('[data-testid="combat-status"]').text()).toContain('CURRENT Cultist');
-    expect(wrapper.get('[data-testid="combat-status"]').text()).toContain('ORDER Host Character → Cultist');
+    expect(wrapper.get('[data-testid="last-damage"]').text()).toContain('Host Character → 邪教徒 · 伤害已结算 · 净伤害 4 · 已击败');
+    expect(wrapper.get('[data-testid="character-health"]').text()).toContain('生命值 7 / 12');
+    expect(wrapper.get('[data-testid="combat-status"]').text()).toContain('当前行动者 邪教徒');
+    expect(wrapper.get('[data-testid="combat-status"]').text()).toContain('行动顺序 Host Character → 邪教徒');
 
-    const forbidden = /Roll Damage|Apply Damage|Damage Input|\bWeapon\b|\bArmor\b|\bAttack\b|\bDodge\b|Fight Back|\bPass\b|Start Combat|End Combat/i;
+    const forbidden = /Roll Damage|Apply Damage|Damage Input|\bWeapon\b|\bArmor\b|\bAttack\b|\bDodge\b|Fight Back|\bPass\b|Start Combat|End Combat|掷伤害|应用伤害|伤害输入|武器|护甲|开始战斗|结束战斗|反击|闪避|跳过|攻击/i;
     expect(wrapper.findAll('button, input, textarea').map((element) => element.text()).join(' ')).not.toMatch(forbidden);
-    expect(wrapper.text()).not.toMatch(forbidden);
+    expect(wrapper.text()).not.toMatch(/Roll Damage|Apply Damage|Damage Input|\bWeapon\b|\bArmor\b|\bAttack\b|\bDodge\b|Fight Back|\bPass\b|Start Combat|End Combat|掷伤害|应用伤害|伤害输入|武器|护甲|开始战斗|结束战斗|反击|闪避|跳过|攻击按钮/i);
     expect(Object.keys(api).join(' ')).not.toMatch(forbidden);
     expect(readFileSync(resolve(process.cwd(), 'src/components/LobbyView.vue'), 'utf8')).not.toMatch(/\b(?:rollDice|parseDice|calculateDamage|applyDamage)\b/i);
   });
 
   it.each([
-    ['investigators_defeated', 'Investigators defeated'],
-    ['opposition_defeated', 'Opposition defeated'],
-    ['combat_ended_before_resolution', 'Combat ended before resolution'],
-    [null, 'Combat ended'],
-    [undefined, 'Combat ended'],
-    ['unexpected_internal_reason', 'Combat ended'],
+    ['investigators_defeated', '调查员战败'],
+    ['opposition_defeated', '敌方战败'],
+    ['combat_ended_before_resolution', '战斗在结算前结束'],
+    [null, '战斗结束'],
+    [undefined, '战斗结束'],
+    ['unexpected_internal_reason', '战斗结束'],
   ])('renders explicit terminal outcome %s as %s only when combat is inactive', (endReason, expectedLabel) => {
     const api = {
       getCombatEncounters: vi.fn().mockResolvedValue([]),
@@ -710,10 +710,10 @@ describe('lobby views', () => {
     });
 
     expect(inactiveWrapper.get('[data-testid="combat-outcome"]').text()).toBe(expectedLabel);
-    expect(inactiveWrapper.get('[data-testid="combat-status"]').text()).not.toContain('CURRENT');
-    expect(inactiveWrapper.get('[data-testid="combat-status"]').text()).toContain('ROUND 3');
-    expect(inactiveWrapper.get('[data-testid="combat-status"]').text()).toContain('ORDER Member → Cultist');
-    expect(inactiveWrapper.get('[data-testid="last-damage"]').text()).toContain('NET 3 · DEFEATED');
+    expect(inactiveWrapper.get('[data-testid="combat-status"]').text()).not.toContain('当前行动者');
+    expect(inactiveWrapper.get('[data-testid="combat-status"]').text()).toContain('回合 3');
+    expect(inactiveWrapper.get('[data-testid="combat-status"]').text()).toContain('行动顺序 Member → 邪教徒');
+    expect(inactiveWrapper.get('[data-testid="last-damage"]').text()).toContain('净伤害 3 · 已击败');
     if (endReason === 'unexpected_internal_reason') {
       expect(inactiveWrapper.text()).not.toContain('unexpected_internal_reason');
     }
@@ -738,7 +738,7 @@ describe('lobby views', () => {
     });
 
     expect(activeWrapper.find('[data-testid="combat-outcome"]').exists()).toBe(false);
-    expect(activeWrapper.get('[data-testid="combat-status"]').text()).toContain('CURRENT Member');
+    expect(activeWrapper.get('[data-testid="combat-status"]').text()).toContain('当前行动者 Member');
   });
 
   it('hides attack, pass, response, pending, and current actor controls when inactive even with malformed projected actions', () => {
@@ -783,9 +783,9 @@ describe('lobby views', () => {
       },
     });
 
-    expect(wrapper.get('[data-testid="combat-outcome"]').text()).toBe('Opposition defeated');
-    expect(wrapper.get('[data-testid="combat-status"]').text()).not.toContain('CURRENT');
-    expect(wrapper.get('[data-testid="combat-status"]').text()).not.toContain('WAITING');
+    expect(wrapper.get('[data-testid="combat-outcome"]').text()).toBe('敌方战败');
+    expect(wrapper.get('[data-testid="combat-status"]').text()).not.toContain('当前行动者');
+    expect(wrapper.get('[data-testid="combat-status"]').text()).not.toContain('等待 ');
     expect(wrapper.find('[data-testid="combat-target"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="combat-attack"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="combat-pass"]').exists()).toBe(false);
@@ -851,7 +851,7 @@ describe('lobby views', () => {
 
     await hostWrapper.setProps({ gameSnapshot: endedSnapshot });
     await flushPromises();
-    expect(hostWrapper.get('[data-testid="combat-outcome"]').text()).toBe('Investigators defeated');
+    expect(hostWrapper.get('[data-testid="combat-outcome"]').text()).toBe('调查员战败');
     expect(hostWrapper.find('[data-testid="combat-start-panel"]').exists()).toBe(true);
     expect(hostWrapper.find('[data-testid="combat-start"]').exists()).toBe(true);
     expect(api.getCombatEncounters).toHaveBeenCalledWith('room-1', 'host-token');
@@ -861,15 +861,15 @@ describe('lobby views', () => {
     await flushPromises();
     expect(hostWrapper.find('[data-testid="combat-outcome"]').exists()).toBe(false);
     expect(hostWrapper.find('[data-testid="combat-start-panel"]').exists()).toBe(false);
-    expect(hostWrapper.get('[data-testid="combat-status"]').text()).toContain('COMBAT ACTIVE');
-    expect(hostWrapper.get('[data-testid="combat-status"]').text()).toContain('CURRENT Host Investigator');
-    expect(hostWrapper.text()).not.toContain('Investigators defeated');
+    expect(hostWrapper.get('[data-testid="combat-status"]').text()).toContain('战斗 · 进行中');
+    expect(hostWrapper.get('[data-testid="combat-status"]').text()).toContain('当前行动者 Host Investigator');
+    expect(hostWrapper.text()).not.toContain('调查员战败');
 
     const memberWrapper = mount(LobbyView, {
       props: { currentPlayerId: 'member', gameSnapshot: endedSnapshot, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room },
     });
     await flushPromises();
-    expect(memberWrapper.get('[data-testid="combat-outcome"]').text()).toBe('Investigators defeated');
+    expect(memberWrapper.get('[data-testid="combat-outcome"]').text()).toBe('调查员战败');
     expect(memberWrapper.find('[data-testid="combat-start-panel"]').exists()).toBe(false);
     expect(memberWrapper.find('[data-testid="combat-start"]').exists()).toBe(false);
     expect(api.getCombatEncounters).toHaveBeenCalledTimes(1);
@@ -893,7 +893,7 @@ describe('lobby views', () => {
       lastCheck: null,
       combat: null,
       investigation: {
-        sceneId: 'warehouse-office',
+        sceneId: 'warehouse-office', sceneLabel: '仓库办公室',
         availableActions: [],
         lastAttempt: {
           actionId: 'search-desk',
@@ -909,8 +909,8 @@ describe('lobby views', () => {
         discoveredClues: [
           {
             clueId: 'shipping-note',
-            title: 'Shipping Note',
-            text: 'A shipment note points to a late-night delivery.',
+            title: '运输单据',
+            text: '一张运输单据指向一次深夜送货。',
             sourceCheckId: 'check-1',
           },
         ],
@@ -932,9 +932,9 @@ describe('lobby views', () => {
       ...discoveredSnapshot,
       revision: 1,
       investigation: {
-        sceneId: 'warehouse-office',
+        sceneId: 'warehouse-office', sceneLabel: '仓库办公室',
         availableActions: [
-          { actionId: 'search-desk', label: 'Search the desk', characterId: 'member-char' },
+          { actionId: 'search-desk', label: '搜索办公桌', characterId: 'member-char' },
         ],
         lastAttempt: null,
         discoveredClues: [],
@@ -945,10 +945,10 @@ describe('lobby views', () => {
       props: { currentPlayerId: 'member', gameSnapshot: initialSnapshot, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room },
     });
 
-    expect(wrapper.get('[data-testid="investigation-panel"]').text()).toContain('warehouse-office');
-    expect(wrapper.get('[data-testid="investigation-action-search-desk"]').text()).toContain('Search the desk');
+    expect(wrapper.get('[data-testid="investigation-panel"]').text()).toContain('仓库办公室');
+    expect(wrapper.get('[data-testid="investigation-action-search-desk"]').text()).toContain('搜索办公桌');
     expect(wrapper.find('[data-testid="investigation-clues"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="investigation-no-clues"]').text()).toContain('No private clues discovered yet.');
+    expect(wrapper.get('[data-testid="investigation-no-clues"]').text()).toContain('尚未发现私人线索。');
 
     await wrapper.get('[data-testid="investigation-action-search-desk"]').trigger('click');
     await flushPromises();
@@ -963,9 +963,9 @@ describe('lobby views', () => {
 
     await wrapper.setProps({ gameSnapshot: discoveredSnapshot });
     expect(wrapper.find('[data-testid="investigation-action-search-desk"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="investigation-attempt"]').text()).toContain('spotHidden');
-    expect(wrapper.get('[data-testid="investigation-attempt"]').text()).toContain('SUCCEEDED');
-    expect(wrapper.get('[data-testid="investigation-clue-shipping-note"]').text()).toContain('A shipment note points to a late-night delivery.');
+    expect(wrapper.get('[data-testid="investigation-attempt"]').text()).toContain('侦查');
+    expect(wrapper.get('[data-testid="investigation-attempt"]').text()).toContain('成功');
+    expect(wrapper.get('[data-testid="investigation-clue-shipping-note"]').text()).toContain('一张运输单据指向一次深夜送货。');
 
     const noInvestigationView = mount(LobbyView, {
       props: {
@@ -981,14 +981,14 @@ describe('lobby views', () => {
     });
     await flushPromises();
     expect(noInvestigationView.find('[data-testid="investigation-panel"]').exists()).toBe(false);
-    expect(noInvestigationView.text()).not.toContain('late-night delivery');
+    expect(noInvestigationView.text()).not.toContain('深夜送货');
   });
 
   it.each([
-    ['stale conflict', new ApiRequestError(409, 'Room unavailable', 'stale_game_revision', 2), 'Game changed; review the current state and choose again.'],
-    ['503 publication failure', new ApiRequestError(503, 'Server unavailable', 'investigation_publication_failed'), 'Investigation result could not be confirmed; refreshed the current game state.'],
-    ['500 consistency failure', new ApiRequestError(500, 'Server unavailable', 'investigation_consistency_failure'), 'Investigation result could not be confirmed; refreshed the current game state.'],
-    ['transport failure', new ApiRequestError(0, 'Network error'), 'Investigation result could not be confirmed; refreshed the current game state.'],
+    ['stale conflict', new ApiRequestError(409, 'Room unavailable', 'stale_game_revision', 2), '游戏状态已变化，请查看当前状态后重新选择。'],
+    ['503 publication failure', new ApiRequestError(503, 'Server unavailable', 'investigation_publication_failed'), '无法确认调查结果，已刷新游戏状态。'],
+    ['500 consistency failure', new ApiRequestError(500, 'Server unavailable', 'investigation_consistency_failure'), '无法确认调查结果，已刷新游戏状态。'],
+    ['transport failure', new ApiRequestError(0, 'Network error'), '无法确认调查结果，已刷新游戏状态。'],
   ])('refreshes once via GET without auto-retrying investigation on %s', async (_label, failure, expectedMessage) => {
     const refreshed: GameSnapshot = {
       roomId: 'room-1',
@@ -1006,7 +1006,7 @@ describe('lobby views', () => {
       ],
       combat: null,
       investigation: {
-        sceneId: 'warehouse-office',
+        sceneId: 'warehouse-office', sceneLabel: '仓库办公室',
         availableActions: [],
         lastAttempt: {
           actionId: 'search-desk',
@@ -1038,9 +1038,9 @@ describe('lobby views', () => {
       ...refreshed,
       revision: 1,
       investigation: {
-        sceneId: 'warehouse-office',
+        sceneId: 'warehouse-office', sceneLabel: '仓库办公室',
         availableActions: [
-          { actionId: 'search-desk', label: 'Search the desk', characterId: 'member-char' },
+          { actionId: 'search-desk', label: '搜索办公桌', characterId: 'member-char' },
         ],
         lastAttempt: null,
         discoveredClues: [],
@@ -1064,14 +1064,14 @@ describe('lobby views', () => {
   it('renders projected exit button, submits exact three travel fields, hides old exit/action, and retains previous clues across scenes', async () => {
     const firstClue = {
       clueId: 'shipping-note',
-      title: 'Shipping Note',
-      text: 'A shipment note points to a late-night delivery.',
+      title: '运输单据',
+      text: '一张运输单据指向一次深夜送货。',
       sourceCheckId: 'check-1',
     };
     const secondClue = {
       clueId: 'crate-marking',
-      title: 'Crate Marking',
-      text: 'A crate bears a chalk mark identifying the next shipment.',
+      title: '货箱标记',
+      text: '一个货箱上有粉笔标记，指明下一批货物。',
       sourceCheckId: 'check-2',
     };
     const baseCharacter = {
@@ -1098,10 +1098,10 @@ describe('lobby views', () => {
       lastCheck: null,
       combat: null,
       investigation: {
-        sceneId: 'warehouse-office',
+        sceneId: 'warehouse-office', sceneLabel: '仓库办公室',
         availableActions: [],
         availableExits: [
-          { exitId: 'to-loading-bay', label: 'Move to Loading Bay', characterId: 'member-char', destinationSceneId: 'loading-bay' },
+          { exitId: 'to-loading-bay', label: '前往装卸区', characterId: 'member-char', destinationSceneId: 'loading-bay' },
         ],
         lastAttempt: {
           actionId: 'search-desk',
@@ -1121,9 +1121,9 @@ describe('lobby views', () => {
       ...officeWithClue,
       revision: 3,
       investigation: {
-        sceneId: 'loading-bay',
+        sceneId: 'loading-bay', sceneLabel: '装卸区',
         availableActions: [
-          { actionId: 'search-crates', label: 'Search the crates', characterId: 'member-char' },
+          { actionId: 'search-crates', label: '搜索货箱', characterId: 'member-char' },
         ],
         availableExits: [],
         lastAttempt: officeWithClue.investigation!.lastAttempt,
@@ -1134,7 +1134,7 @@ describe('lobby views', () => {
       ...movedSnapshot,
       revision: 4,
       investigation: {
-        sceneId: 'loading-bay',
+        sceneId: 'loading-bay', sceneLabel: '装卸区',
         availableActions: [],
         availableExits: [],
         lastAttempt: {
@@ -1161,7 +1161,7 @@ describe('lobby views', () => {
       props: { currentPlayerId: 'member', gameSnapshot: officeWithClue, busy: false, errorMessage: '', connectionStatus: 'connected', api, token: 'member-token', room },
     });
 
-    expect(wrapper.get('[data-testid="investigation-exit-to-loading-bay"]').text()).toContain('Move to Loading Bay');
+    expect(wrapper.get('[data-testid="investigation-exit-to-loading-bay"]').text()).toContain('前往装卸区');
     await wrapper.get('[data-testid="investigation-exit-to-loading-bay"]').trigger('click');
     await flushPromises();
 
@@ -1174,18 +1174,18 @@ describe('lobby views', () => {
     expect(wrapper.emitted('gameSnapshot')?.[0]).toEqual([movedSnapshot]);
 
     await wrapper.setProps({ gameSnapshot: movedSnapshot });
-    expect(wrapper.get('[data-testid="investigation-panel"]').text()).toContain('loading-bay');
+    expect(wrapper.get('[data-testid="investigation-panel"]').text()).toContain('装卸区');
     expect(wrapper.find('[data-testid="investigation-exit-to-loading-bay"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="investigation-action-search-desk"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="investigation-action-search-crates"]').text()).toContain('Search the crates');
-    expect(wrapper.get('[data-testid="investigation-clue-shipping-note"]').text()).toContain('A shipment note points to a late-night delivery.');
+    expect(wrapper.get('[data-testid="investigation-action-search-crates"]').text()).toContain('搜索货箱');
+    expect(wrapper.get('[data-testid="investigation-clue-shipping-note"]').text()).toContain('一张运输单据指向一次深夜送货。');
 
     await wrapper.get('[data-testid="investigation-action-search-crates"]').trigger('click');
     await flushPromises();
     expect(api.searchInvestigation).toHaveBeenCalledTimes(1);
     await wrapper.setProps({ gameSnapshot: bothCluesSnapshot });
-    expect(wrapper.get('[data-testid="investigation-clue-shipping-note"]').text()).toContain('Shipping Note');
-    expect(wrapper.get('[data-testid="investigation-clue-crate-marking"]').text()).toContain('A crate bears a chalk mark identifying the next shipment.');
+    expect(wrapper.get('[data-testid="investigation-clue-shipping-note"]').text()).toContain('运输单据');
+    expect(wrapper.get('[data-testid="investigation-clue-crate-marking"]').text()).toContain('一个货箱上有粉笔标记，指明下一批货物。');
 
     const clientSource = readClientProductionSource(resolve(process.cwd(), 'src'));
     expect(clientSource).not.toContain('warehouse-office');
@@ -1194,14 +1194,16 @@ describe('lobby views', () => {
     expect(clientSource).not.toContain('search-crates');
     expect(clientSource).not.toContain('crate-marking');
     expect(clientSource).not.toContain('chalk mark');
+    expect(clientSource).not.toContain('深夜送货');
+    expect(clientSource).not.toContain('粉笔标记');
   });
 
   it.each([
-    ['stale conflict', new ApiRequestError(409, 'Room unavailable', 'stale_game_revision', 3), 'Game changed; review the current state and choose again.'],
-    ['state conflict', new ApiRequestError(409, 'Room unavailable', 'investigation_state_conflict', 2), 'Game changed; review the current state and choose again.'],
-    ['503 publication failure', new ApiRequestError(503, 'Server unavailable', 'investigation_publication_failed'), 'Scene transition could not be confirmed; refreshed the current game state.'],
-    ['500 consistency failure', new ApiRequestError(500, 'Server unavailable', 'investigation_consistency_failure'), 'Scene transition could not be confirmed; refreshed the current game state.'],
-    ['transport failure', new ApiRequestError(0, 'Network error'), 'Scene transition could not be confirmed; refreshed the current game state.'],
+    ['stale conflict', new ApiRequestError(409, 'Room unavailable', 'stale_game_revision', 3), '游戏状态已变化，请查看当前状态后重新选择。'],
+    ['state conflict', new ApiRequestError(409, 'Room unavailable', 'investigation_state_conflict', 2), '游戏状态已变化，请查看当前状态后重新选择。'],
+    ['503 publication failure', new ApiRequestError(503, 'Server unavailable', 'investigation_publication_failed'), '无法确认场景切换，已刷新游戏状态。'],
+    ['500 consistency failure', new ApiRequestError(500, 'Server unavailable', 'investigation_consistency_failure'), '无法确认场景切换，已刷新游戏状态。'],
+    ['transport failure', new ApiRequestError(0, 'Network error'), '无法确认场景切换，已刷新游戏状态。'],
   ])('refreshes once via GET without auto-retrying investigation travel on %s', async (_label, failure, expectedMessage) => {
     const refreshed: GameSnapshot = {
       roomId: 'room-1',
@@ -1219,9 +1221,9 @@ describe('lobby views', () => {
       ],
       combat: null,
       investigation: {
-        sceneId: 'loading-bay',
+        sceneId: 'loading-bay', sceneLabel: '装卸区',
         availableActions: [
-          { actionId: 'search-crates', label: 'Search the crates', characterId: 'member-char' },
+          { actionId: 'search-crates', label: '搜索货箱', characterId: 'member-char' },
         ],
         availableExits: [],
         lastAttempt: null,
@@ -1244,10 +1246,10 @@ describe('lobby views', () => {
       ...refreshed,
       revision: 2,
       investigation: {
-        sceneId: 'warehouse-office',
+        sceneId: 'warehouse-office', sceneLabel: '仓库办公室',
         availableActions: [],
         availableExits: [
-          { exitId: 'to-loading-bay', label: 'Move to Loading Bay', characterId: 'member-char', destinationSceneId: 'loading-bay' },
+          { exitId: 'to-loading-bay', label: '前往装卸区', characterId: 'member-char', destinationSceneId: 'loading-bay' },
         ],
         lastAttempt: null,
         discoveredClues: [],

@@ -15,7 +15,7 @@ describe('AiNarrativePanel', () => {
     const heading = nullWrapper.get('h2');
     expect(section.attributes('aria-labelledby')).toBe(heading.attributes('id'));
     expect(section.attributes('aria-busy')).toBe('false');
-    expect(nullWrapper.get('[data-testid="ai-narrative-empty"]').text()).toContain('No public Keeper narration yet.');
+    expect(nullWrapper.get('[data-testid="ai-narrative-empty"]').text()).toContain('尚无公开叙事。');
     expect(nullWrapper.find('[data-testid="ai-narrative-list"]').exists()).toBe(false);
     expect(nullWrapper.find('[data-testid="ai-narrative-pending"]').exists()).toBe(false);
 
@@ -29,8 +29,8 @@ describe('AiNarrativePanel', () => {
       },
     });
 
-    expect(emptyWrapper.get('[data-testid="ai-narrative-sequence"]').text()).toContain('SEQ 0');
-    expect(emptyWrapper.get('[data-testid="ai-narrative-empty"]').text()).toContain('No public Keeper narration yet.');
+    expect(emptyWrapper.get('[data-testid="ai-narrative-sequence"]').text()).toContain('序号 0');
+    expect(emptyWrapper.get('[data-testid="ai-narrative-empty"]').text()).toContain('尚无公开叙事。');
   });
 
   it('renders pending indication when busy or status is pending and maps safe statuses without echoing raw errors', () => {
@@ -39,7 +39,7 @@ describe('AiNarrativePanel', () => {
     });
 
     expect(busyWrapper.get('[data-testid="ai-narrative-panel"]').attributes('aria-busy')).toBe('true');
-    expect(busyWrapper.get('[data-testid="ai-narrative-pending"]').text()).toContain('Keeper narration is being prepared');
+    expect(busyWrapper.get('[data-testid="ai-narrative-pending"]').text()).toContain('守秘人正在生成叙事');
     expect(busyWrapper.find('[data-testid="ai-narrative-status"]').exists()).toBe(false);
 
     const rawProviderLeak = 'HTTP 502 upstream OpenAI key sk-secret-12345 stacktrace';
@@ -51,7 +51,7 @@ describe('AiNarrativePanel', () => {
     });
 
     expect(unsafeStatusWrapper.get('[data-testid="ai-narrative-status"]').text()).toBe(
-      'Narration is temporarily unavailable.',
+      '叙事暂不可用。',
     );
     expect(unsafeStatusWrapper.text()).not.toContain(rawProviderLeak);
     expect(unsafeStatusWrapper.html()).not.toContain('sk-secret-12345');
@@ -60,7 +60,7 @@ describe('AiNarrativePanel', () => {
       props: { snapshot: null, status: 'pending' },
     });
     expect(pendingStatusWrapper.get('[data-testid="ai-narrative-panel"]').attributes('aria-busy')).toBe('true');
-    expect(pendingStatusWrapper.get('[data-testid="ai-narrative-pending"]').text()).toContain('Keeper narration is being prepared');
+    expect(pendingStatusWrapper.get('[data-testid="ai-narrative-pending"]').text()).toContain('守秘人正在生成叙事');
     expect(pendingStatusWrapper.find('[data-testid="ai-narrative-status"]').exists()).toBe(false);
 
     const idleWrapper = mount(AiNarrativePanel, {
@@ -73,7 +73,7 @@ describe('AiNarrativePanel', () => {
     });
     expect(staleWrapper.get('[data-testid="ai-narrative-status"]').attributes('role')).toBe('status');
     expect(staleWrapper.get('[data-testid="ai-narrative-status"]').text()).toBe(
-      'Narration was skipped because the room state changed.',
+      '房间状态已变化，本次叙事已取消。',
     );
 
     const failedWrapper = mount(AiNarrativePanel, {
@@ -81,7 +81,7 @@ describe('AiNarrativePanel', () => {
     });
     expect(failedWrapper.get('[data-testid="ai-narrative-status"]').attributes('role')).toBe('alert');
     expect(failedWrapper.get('[data-testid="ai-narrative-status"]').text()).toBe(
-      'Narration could not be completed. Try again later.',
+      '叙事未能完成，请稍后重试。',
     );
   });
 

@@ -43,7 +43,7 @@ internal sealed class AiNarrativeContextBuilder : IAiNarrativeContextBuilder
         "2. Proposal-only narrative: do not propose, claim, or apply any state mutations, scene transitions, inventory changes, or rule effects.\n" +
         "3. Do not claim or invent hidden clues, private discoveries, secret knowledge, dice rolls, check targets, pass/fail outcomes, character stats, HP or health changes, or combat results.\n" +
         "4. Do not fabricate canonical facts beyond the public scene facts provided in the user JSON.\n" +
-        "5. Refer to investigators only by their provided public actor aliases (for example, \"Investigator 1\").";
+        "5. Refer to investigators only by their provided public actor aliases (for example, \"Investigator 1\"). Write the narrative field in Simplified Chinese (zh-CN), using natural tabletop RPG terminology. Keep JSON field names and identity values unchanged.";
 
     private static readonly int SystemPromptUtf8ByteCount = StrictUtf8.GetByteCount(SystemPrompt);
 

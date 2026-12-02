@@ -32,21 +32,21 @@ internal static class InvestigationDefinition
     internal const string SceneId = "warehouse-office";
     internal const string LoadingBaySceneId = "loading-bay";
     internal const string SearchDeskActionId = "search-desk";
-    internal const string SearchDeskActionLabel = "Search the desk";
+    internal const string SearchDeskActionLabel = "搜索办公桌";
     internal const string SearchDeskCheckKey = "spotHidden";
     internal const string SearchDeskDifficulty = "hard";
     internal const string ShippingNoteClueId = "shipping-note";
-    internal const string ShippingNoteClueTitle = "Shipping Note";
-    internal const string ShippingNoteClueText = "A shipment note points to a late-night delivery.";
+    internal const string ShippingNoteClueTitle = "运输单据";
+    internal const string ShippingNoteClueText = "一张运输单据指向一次深夜送货。";
     internal const string ToLoadingBayExitId = "to-loading-bay";
-    internal const string ToLoadingBayExitLabel = "Move to Loading Bay";
+    internal const string ToLoadingBayExitLabel = "前往装卸区";
     internal const string SearchCratesActionId = "search-crates";
-    internal const string SearchCratesActionLabel = "Search the crates";
+    internal const string SearchCratesActionLabel = "搜索货箱";
     internal const string SearchCratesCheckKey = "spotHidden";
     internal const string SearchCratesDifficulty = "hard";
     internal const string CrateMarkingClueId = "crate-marking";
-    internal const string CrateMarkingClueTitle = "Crate Marking";
-    internal const string CrateMarkingClueText = "A crate bears a chalk mark identifying the next shipment.";
+    internal const string CrateMarkingClueTitle = "货箱标记";
+    internal const string CrateMarkingClueText = "一个货箱上有粉笔标记，指明下一批货物。";
 
     internal static AuthoredInvestigationAction SearchDesk { get; } = new(
         SceneId,

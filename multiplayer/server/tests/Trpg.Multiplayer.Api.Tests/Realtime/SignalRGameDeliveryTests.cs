@@ -134,12 +134,14 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
         var memberBJson = JsonSerializer.Serialize(liveMemberBSnapshot, webOptions);
         Assert.DoesNotContain("shipping-note", memberBJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("late-night delivery", memberBJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("深夜送货").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(memberBJson), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(ownerClue.SourceCheckId.ToString(), memberBJson, StringComparison.OrdinalIgnoreCase);
 
         Assert.Null(liveHostSnapshot.Investigation);
         var hostJson = JsonSerializer.Serialize(liveHostSnapshot, webOptions);
         Assert.DoesNotContain("shipping-note", hostJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("late-night delivery", hostJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("深夜送货").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(hostJson), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(ownerClue.SourceCheckId.ToString(), hostJson, StringComparison.OrdinalIgnoreCase);
 
         // Verify HTTP GET parity and reconnect AttachSession parity without extra dice or publications.
@@ -400,6 +402,7 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
         Assert.DoesNotContain("shipping-note", memberBJson4, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("crate-marking", memberBJson4, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("chalk mark", memberBJson4, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("粉笔标记").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(memberBJson4), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(check1Id.ToString(), memberBJson4, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(check2Id.ToString(), memberBJson4, StringComparison.OrdinalIgnoreCase);
         Assert.Single(liveMemberBRev4.Investigation!.AvailableActions, action => action.ActionId == "search-crates");
@@ -407,6 +410,7 @@ public sealed class SignalRGameDeliveryTests(WebApplicationFactory<Program> fact
         var hostJson4 = JsonSerializer.Serialize(liveHostRev4, webOptions);
         Assert.DoesNotContain("crate-marking", hostJson4, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("chalk mark", hostJson4, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(System.Text.RegularExpressions.Regex.Unescape(System.Text.Json.JsonSerializer.Serialize("粉笔标记").Trim('"')), System.Text.RegularExpressions.Regex.Unescape(hostJson4), StringComparison.OrdinalIgnoreCase);
 
         var publicationsAfterSearch2 = tracker.GetPublishedRevisions().ToArray();
 

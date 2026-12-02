@@ -116,9 +116,9 @@ describe('LobbyView Phase 3H narrative integration', () => {
       },
     });
     await flushPromises();
-    expect(wrapper.get('[data-testid="narrative-generate-hint"]').text()).toContain('Set an API key');
+    expect(wrapper.get('[data-testid="narrative-generate-hint"]').text()).toContain('设置 API 密钥');
     expect(wrapper.get('[data-testid="narrative-generate-button"]').attributes('disabled')).toBeDefined();
-    expect(wrapper.text()).toContain('not a list of raw actions');
+    expect(wrapper.text()).toContain('不会直接看到原始行动列表');
     await wrapper.setProps({
       room: makeRoom({
         revision: 2,
@@ -126,7 +126,7 @@ describe('LobbyView Phase 3H narrative integration', () => {
       }),
     });
     await flushPromises();
-    expect(wrapper.get('[data-testid="narrative-generate-hint"]').text()).toContain('Wait for at least one public action');
+    expect(wrapper.get('[data-testid="narrative-generate-hint"]').text()).toContain('至少需要一名玩家提交公开行动');
     expect(wrapper.get('[data-testid="narrative-generate-button"]').attributes('disabled')).toBeDefined();
     wrapper.unmount();
   });
@@ -258,10 +258,10 @@ describe('LobbyView Phase 3H narrative integration', () => {
     await flushPromises();
 
     expect(observerWrapper.find('[data-testid="narrative-declare-form"]').exists()).toBe(false);
-    expect(observerWrapper.get('[data-testid="narrative-no-character"]').text()).toContain('Only players controlling an investigator character');
+    expect(observerWrapper.get('[data-testid="narrative-no-character"]').text()).toContain('只有拥有调查员角色的玩家');
   });
 
-  it('enforces 1024 UTF-8 bytes via TextEncoder, submits exact declare fields without auto-generating, and prevents duplicate in-flight mutations', async () => {
+  it('enforces 1024 UTF-8 字节 via TextEncoder, submits exact declare fields without auto-generating, and prevents duplicate in-flight mutations', async () => {
     let resolveDeclare: (view: NarrativeViewSnapshot) => void = () => undefined;
     const afterDeclareView = makeNarrativeView({
       batch: {
@@ -323,19 +323,19 @@ describe('LobbyView Phase 3H narrative integration', () => {
     });
     await flushPromises();
 
-    // 342 CJK chars => 342 UTF-16 code units, 1026 UTF-8 bytes (> 1024) must be blocked client-side.
+    // 342 CJK chars => 342 UTF-16 code units, 1026 UTF-8 字节 (> 1024) must be blocked client-side.
     const overLimitText = '查'.repeat(342);
     await wrapper.get('[data-testid="narrative-action-input"]').setValue(overLimitText);
-    expect(wrapper.get('[data-testid="narrative-action-bytes"]').text()).toContain('1026 / 1024 UTF-8 bytes');
+    expect(wrapper.get('[data-testid="narrative-action-bytes"]').text()).toContain('1026 / 1024 UTF-8 字节');
     expect(wrapper.find('[data-testid="narrative-action-limit-error"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="narrative-declare-submit"]').attributes('disabled')).toBeDefined();
     await wrapper.get('[data-testid="narrative-declare-form"]').trigger('submit');
     expect(api.declareNarrativeAction).not.toHaveBeenCalled();
 
-    // Exact 1024 UTF-8 bytes (341 CJK chars * 3 + 1 ASCII byte = 1024) is accepted.
+    // Exact 1024 UTF-8 字节 (341 CJK chars * 3 + 1 ASCII byte = 1024) is accepted.
     const exactLimitText = `${'查'.repeat(341)}a`;
     await wrapper.get('[data-testid="narrative-action-input"]').setValue(exactLimitText);
-    expect(wrapper.get('[data-testid="narrative-action-bytes"]').text()).toContain('1024 / 1024 UTF-8 bytes');
+    expect(wrapper.get('[data-testid="narrative-action-bytes"]').text()).toContain('1024 / 1024 UTF-8 字节');
     expect(wrapper.get('[data-testid="narrative-declare-submit"]').attributes('disabled')).toBeUndefined();
 
     // Submit twice while in flight: busy disables duplicate submission.
@@ -355,7 +355,7 @@ describe('LobbyView Phase 3H narrative integration', () => {
     // POST success applies authorized view directly without extra GET or auto-generate.
     expect(api.getNarrative).toHaveBeenCalledTimes(1);
     expect(api.generateNarrative).not.toHaveBeenCalled();
-    expect(wrapper.get('[data-testid="narrative-batch-count"]').text()).toContain('1 submitted');
+    expect(wrapper.get('[data-testid="narrative-batch-count"]').text()).toContain('1 人已提交');
     expect(wrapper.find('[data-testid="narrative-batch-submitted"]').exists()).toBe(true);
     expect((wrapper.get('[data-testid="narrative-action-input"]').element as HTMLTextAreaElement).value).toBe('');
 
@@ -373,7 +373,7 @@ describe('LobbyView Phase 3H narrative integration', () => {
     await flushPromises();
 
     expect(api.getNarrative).toHaveBeenCalledTimes(1);
-    expect(wrapper.get('[data-testid="ai-narrative-sequence"]').text()).toContain('SEQ 1');
+    expect(wrapper.get('[data-testid="ai-narrative-sequence"]').text()).toContain('序号 1');
     expect(wrapper.get('[data-testid="ai-narrative-entry-text"]').text()).toBe('The floorboards creak beneath your boots.');
   });
 
@@ -417,8 +417,8 @@ describe('LobbyView Phase 3H narrative integration', () => {
     expect(api.getGame).toHaveBeenCalledTimes(1);
     expect(api.getGame).toHaveBeenCalledWith('room-1', 'member-token');
     expect(wrapper.emitted('gameSnapshot')?.[0]).toEqual([staleRefreshedGame]);
-    expect(wrapper.get('[data-testid="ai-narrative-status"]').text()).toContain('Narration was skipped because the room state changed.');
-    expect(wrapper.get('[data-testid="narrative-error"]').text()).toContain('Game state changed');
+    expect(wrapper.get('[data-testid="ai-narrative-status"]').text()).toContain('房间状态已变化，本次叙事已取消。');
+    expect(wrapper.get('[data-testid="narrative-error"]').text()).toContain('游戏状态已变化');
 
     // When parent applies the refreshed gameSnapshot at the exact recovered revision, no redundant third GET fires.
     await wrapper.setProps({ gameSnapshot: staleRefreshedGame });
@@ -461,10 +461,10 @@ describe('LobbyView Phase 3H narrative integration', () => {
   });
 
   it.each([
-    ['transport failure', new ApiRequestError(0, 'Network error'), 'Narration request could not be confirmed; refreshed the current narrative state.', 'Narration could not be completed. Try again later.'],
-    ['503 unavailable', new ApiRequestError(503, 'Server unavailable', 'narrative_unavailable'), '', 'AI Keeper narration is currently unavailable.'],
-    ['502 rejected', new ApiRequestError(502, 'Server unavailable', 'narrative_rejected'), '', 'Narration could not be displayed because the response was rejected.'],
-    ['500 failed', new ApiRequestError(500, 'Server unavailable', 'narrative_failed'), '', 'Narration could not be completed. Try again later.'],
+    ['transport failure', new ApiRequestError(0, 'Network error'), '无法确认叙事请求结果，已刷新叙事状态。', '叙事未能完成，请稍后重试。'],
+    ['503 unavailable', new ApiRequestError(503, 'Server unavailable', 'narrative_unavailable'), '', 'AI 守秘人叙事暂不可用。'],
+    ['502 rejected', new ApiRequestError(502, 'Server unavailable', 'narrative_rejected'), '', '模型响应未通过校验，无法显示叙事。'],
+    ['500 failed', new ApiRequestError(500, 'Server unavailable', 'narrative_failed'), '', '叙事未能完成，请稍后重试。'],
   ] as const)('refreshes narrative once on %s during generate without auto-retrying or echoing raw text', async (_label, failure, expectedBanner, expectedPanelStatus) => {
     const api = makeNarrativeApi({
       getNarrative: vi.fn()
@@ -500,10 +500,10 @@ describe('LobbyView Phase 3H narrative integration', () => {
   });
 
   it.each([
-    [400, 'narrative_invalid_intent', 'Public action was rejected as invalid. Check your text and try again.'],
-    [403, 'narrative_not_eligible', 'You are not currently eligible for this narration action.'],
-    [409, 'narrative_already_submitted', 'Your character has already submitted an action for the current batch.'],
-    [409, 'narrative_busy', 'A narration request is already in progress.'],
+    [400, 'narrative_invalid_intent', '公开行动无效，请检查输入后重试。'],
+    [403, 'narrative_not_eligible', '当前不满足叙事行动条件。'],
+    [409, 'narrative_already_submitted', '你的角色已提交本轮行动。'],
+    [409, 'narrative_busy', '已有叙事请求正在进行。'],
   ] as const)('maps safe non-5xx narrative code %s %s without auto-retry or raw leak', async (status, code, expectedMessage) => {
     const api = makeNarrativeApi({
       getNarrative: vi.fn().mockResolvedValue(makeNarrativeView({ batch: { canSubmit: true } })),
@@ -661,12 +661,12 @@ describe('LobbyView Phase 3H narrative integration', () => {
     await wrapper.setProps({ narrativeRefreshKey: 1 });
     await flushPromises();
     expect(wrapper.get('[data-testid="ai-narrative-entry-text"]').text()).toBe('Room 1 original narration.');
-    expect(wrapper.get('[data-testid="narrative-batch-count"]').text()).toContain('0 submitted');
+    expect(wrapper.get('[data-testid="narrative-batch-count"]').text()).toContain('0 人已提交');
 
     // Same-sequence non-conflicting batch update is accepted.
     await wrapper.setProps({ narrativeRefreshKey: 2 });
     await flushPromises();
-    expect(wrapper.get('[data-testid="narrative-batch-count"]').text()).toContain('1 submitted');
+    expect(wrapper.get('[data-testid="narrative-batch-count"]').text()).toContain('1 人已提交');
 
     // Start a delayed room-1 refresh, then switch rooms to room-2.
     await wrapper.setProps({ narrativeRefreshKey: 3 });
