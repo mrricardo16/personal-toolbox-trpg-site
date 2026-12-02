@@ -140,6 +140,8 @@ public sealed class AiCompletionGatewayTests
         Assert.Equal(DecompressionMethods.None, handler.AutomaticDecompression);
         Assert.True(handler.ConnectTimeout > TimeSpan.Zero);
         Assert.True(handler.ConnectTimeout <= AiCompletionGatewayOptions.MaxAllowedTimeout);
+        Assert.NotNull(handler.ConnectCallback);
+        Assert.Null(handler.SslOptions.RemoteCertificateValidationCallback);
 
         var options = new AiCompletionGatewayOptions(
             requestTimeout: TimeSpan.FromSeconds(15),
@@ -741,7 +743,10 @@ public sealed class AiCompletionGatewayTests
     [InlineData(TestSecret, $"Echo: {TestSecret}")]
     [InlineData(TestSecret, "Echo: test-only-secret-do-not-leak-123456")]
     [InlineData(TestSecret, "Echo: \\u0054EST-ONLY-SECRET-DO-NOT-LEAK-123456")]
+    [InlineData(TestSecret, "{\\\"narration\\\":\\\"Echo: \\\\u0054EST-ONLY-SECRET-DO-NOT-LEAK-123456\\\"}")]
+    [InlineData(TestSecret, "Echo: %54EST-ONLY-SECRET-DO-NOT-LEAK-123456")]
     [InlineData("sk-test+secret/value=1234", "Echo: sk-test%2Bsecret%2Fvalue%3D1234")]
+    [InlineData("sk-test+secret/value=1234", "{\\\"narration\\\":\\\"sk-test+secret\\\\/value=1234\\\"}")]
     public async Task CompleteAsync_RejectsCredentialEchoInReturnedContentWithoutLeak(
         string credential,
         string rawJsonContentLiteral)

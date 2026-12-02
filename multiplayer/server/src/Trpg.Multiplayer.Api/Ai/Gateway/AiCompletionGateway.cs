@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using Trpg.Multiplayer.Api.Ai.Transport;
 using Trpg.Multiplayer.Api.Rooms;
 
 namespace Trpg.Multiplayer.Api.Ai.Gateway;
@@ -169,10 +170,13 @@ internal sealed class AiCompletionGateway : IAiCompletionGateway
             stopwatch.Stop();
             return Fail(AiCompletionFailureCodes.Timeout, stopwatch.ElapsedMilliseconds);
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException ex)
         {
             stopwatch.Stop();
-            return Fail(AiCompletionFailureCodes.NetworkError, stopwatch.ElapsedMilliseconds);
+            var code = AiTransportPolicyException.TryFind(ex, out var policyException)
+                ? policyException.FailureCode
+                : AiCompletionFailureCodes.NetworkError;
+            return Fail(code, stopwatch.ElapsedMilliseconds);
         }
         catch (IOException)
         {
@@ -642,27 +646,146 @@ internal sealed class AiCompletionGateway : IAiCompletionGateway
             return false;
         }
 
-        if (content.Contains(credential, StringComparison.Ordinal))
+        if (MatchesCredentialVariant(content, credential))
+        {
+            return true;
+        }
+
+        var current = content;
+        for (var pass = 0; pass < 2 && current.Contains('\\', StringComparison.Ordinal); pass++)
+        {
+            var decoded = DecodeJsonStringEscapes(current);
+            if (string.Equals(decoded, current, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            if (MatchesCredentialVariant(decoded, credential))
+            {
+                return true;
+            }
+
+            current = decoded;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesCredentialVariant(string text, string credential)
+    {
+        if (text.Contains(credential, StringComparison.Ordinal))
         {
             return true;
         }
 
         if (credential.Length >= 8)
         {
-            if (content.Contains(credential, StringComparison.OrdinalIgnoreCase))
+            if (text.Contains(credential, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
             var escaped = Uri.EscapeDataString(credential);
             if (!string.Equals(escaped, credential, StringComparison.Ordinal)
-                && content.Contains(escaped, StringComparison.OrdinalIgnoreCase))
+                && text.Contains(escaped, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
+            }
+
+            if (text.Contains('%', StringComparison.Ordinal))
+            {
+                var unescaped = Uri.UnescapeDataString(text);
+                if (unescaped.Contains(credential, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
             }
         }
 
         return false;
+    }
+
+    private static string DecodeJsonStringEscapes(string value)
+    {
+        var builder = new StringBuilder(value.Length);
+        for (var i = 0; i < value.Length; i++)
+        {
+            var ch = value[i];
+            if (ch == '\\' && i + 1 < value.Length)
+            {
+                var next = value[i + 1];
+                switch (next)
+                {
+                    case '"':
+                        builder.Append('"');
+                        i++;
+                        continue;
+                    case '\\':
+                        builder.Append('\\');
+                        i++;
+                        continue;
+                    case '/':
+                        builder.Append('/');
+                        i++;
+                        continue;
+                    case 'b':
+                        builder.Append('\b');
+                        i++;
+                        continue;
+                    case 'f':
+                        builder.Append('\f');
+                        i++;
+                        continue;
+                    case 'n':
+                        builder.Append('\n');
+                        i++;
+                        continue;
+                    case 'r':
+                        builder.Append('\r');
+                        i++;
+                        continue;
+                    case 't':
+                        builder.Append('\t');
+                        i++;
+                        continue;
+                    case 'u' when i + 5 < value.Length
+                        && TryParseHex4(value.AsSpan(i + 2, 4), out var codeUnit):
+                        builder.Append(codeUnit);
+                        i += 5;
+                        continue;
+                }
+            }
+
+            builder.Append(ch);
+        }
+
+        return builder.ToString();
+    }
+
+    private static bool TryParseHex4(ReadOnlySpan<char> hex, out char result)
+    {
+        var value = 0;
+        for (var i = 0; i < 4; i++)
+        {
+            var digit = hex[i] switch
+            {
+                >= '0' and <= '9' => hex[i] - '0',
+                >= 'a' and <= 'f' => hex[i] - 'a' + 10,
+                >= 'A' and <= 'F' => hex[i] - 'A' + 10,
+                _ => -1
+            };
+
+            if (digit < 0)
+            {
+                result = default;
+                return false;
+            }
+
+            value = (value << 4) | digit;
+        }
+
+        result = (char)value;
+        return true;
     }
 
     private AiCompletionResult Fail(string failureCode, long? latencyMs = null)
