@@ -101,6 +101,36 @@ function makeNarrativeApi(overrides: Partial<Record<keyof RoomsApi, ReturnType<t
 }
 
 describe('LobbyView Phase 3H narrative integration', () => {
+  it('explains disabled host generation and clarifies what public actions expose', async () => {
+    const api = makeNarrativeApi();
+    const wrapper = mount(LobbyView, {
+      props: {
+        room: makeRoom(),
+        gameSnapshot: makeGameSnapshot(),
+        currentPlayerId: 'host',
+        busy: false,
+        errorMessage: '',
+        connectionStatus: 'connected',
+        api,
+        token: 'host-token',
+      },
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="narrative-generate-hint"]').text()).toContain('Set an API key');
+    expect(wrapper.get('[data-testid="narrative-generate-button"]').attributes('disabled')).toBeDefined();
+    expect(wrapper.text()).toContain('not a list of raw actions');
+    await wrapper.setProps({
+      room: makeRoom({
+        revision: 2,
+        aiConfiguration: { provider: 'deepseek', endpoint: 'https://api.deepseek.com/v1/chat/completions', model: 'deepseek-chat', credentialPresent: true },
+      }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="narrative-generate-hint"]').text()).toContain('Wait for at least one public action');
+    expect(wrapper.get('[data-testid="narrative-generate-button"]').attributes('disabled')).toBeDefined();
+    wrapper.unmount();
+  });
+
   it('does not fetch or render narrative workspace before the game is initialized', async () => {
     const api = makeNarrativeApi();
     const wrapper = mount(LobbyView, {

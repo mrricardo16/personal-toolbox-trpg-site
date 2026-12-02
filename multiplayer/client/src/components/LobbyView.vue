@@ -1037,10 +1037,10 @@ onBeforeUnmount(() => {
           >
             <label for="narrative-action-input">
               Public action for {{ ownCharacter.name }}
-              <span class="label-note">visible to the whole table</span>
+              <span class="label-note">public narration input</span>
             </label>
             <p class="muted-copy narrative-public-note">
-              Shared publicly with the room and AI Keeper narration context. Do not enter private clues you intend to keep hidden.
+              Sent to the AI Keeper as public narration input. The room sees the submitted count and generated narration, not a list of raw actions. Do not enter private clues you intend to keep hidden.
             </p>
             <textarea
               id="narrative-action-input"
@@ -1084,6 +1084,16 @@ onBeforeUnmount(() => {
             Only players controlling an investigator character can submit public actions.
           </p>
 
+          <p
+            v-if="isHost && !narrativeView.batch.canGenerate && narrativeView.batch.state !== 'generating'"
+            class="muted-copy"
+            data-testid="narrative-generate-hint"
+          >
+            <template v-if="gameSnapshot.combat?.active">Narration is unavailable during active combat.</template>
+            <template v-else-if="!room.aiConfiguration?.credentialPresent">Set an API key in the Host AI configuration above to enable narration.</template>
+            <template v-else-if="narrativeView.batch.declarationCount === 0">Wait for at least one public action before generating narration.</template>
+            <template v-else>Narration is currently unavailable. Check the room state and AI configuration.</template>
+          </p>
           <button
             v-if="isHost"
             class="primary-button narrative-generate-button"

@@ -191,7 +191,7 @@ onBeforeUnmount(() => { void roomConnection?.stop(); });
 
 <template>
   <div class="app-frame">
-    <div class="topline"><span>TRPG AI HOST ASSISTANT</span><span>PHASE 2B / GAME</span></div>
+    <div class="topline"><span>TRPG AI HOST ASSISTANT</span><span>MULTIPLAYER / AI KEEPER</span></div>
     <HomeView v-if="!room" :busy="busy" :error-message="errorMessage || recoveryMessage" @create="createRoom" @join="joinRoom" />
     <LobbyView v-else :room="room" :game-snapshot="gameSnapshot" :current-player-id="session!.playerId" :busy="busy" :error-message="errorMessage" :connection-status="connectionStatus" :narrative-refresh-key="narrativeRefreshKey" :api="roomsApi" :token="session!.playerSessionToken" @ready="toggleReady" @leave="leaveRoom" @snapshot="room = $event" @game-snapshot="acceptGameSnapshot" />
   </div>
