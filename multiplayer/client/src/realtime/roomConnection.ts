@@ -2,8 +2,8 @@ import {
   HubConnectionBuilder,
   type HubConnection,
 } from '@microsoft/signalr';
-import type { RoomSnapshot } from '../contracts/rooms';
-import type { CheckResolvedEvent, GameSnapshot } from '../contracts/rooms';
+import type { NarrativeChangedEvent } from '../contracts/narrative';
+import type { CheckResolvedEvent, GameSnapshot, RoomSnapshot } from '../contracts/rooms';
 
 export type RoomConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
@@ -25,6 +25,7 @@ export interface RoomConnectionCallbacks {
   onSnapshot(snapshot: RoomSnapshot): void;
   onGameSnapshot(snapshot: GameSnapshot): void;
   onCheckResolved(event: CheckResolvedEvent): void;
+  onNarrativeChanged?(event: NarrativeChangedEvent): void;
   onRoomClosed(): void;
   onStatus(status: RoomConnectionStatus): void;
 }
@@ -75,6 +76,7 @@ export class RoomConnection {
     connection.on('RoomSnapshot', (snapshot: RoomSnapshot) => this.callbacks.onSnapshot(snapshot));
     connection.on('GameSnapshot', (snapshot: GameSnapshot) => this.callbacks.onGameSnapshot(snapshot));
     connection.on('CheckResolved', (event: CheckResolvedEvent) => this.callbacks.onCheckResolved(event));
+    connection.on('NarrativeChanged', (event: unknown) => this.acceptNarrativeChanged(event));
     connection.on('MemberJoined', (event: { snapshot?: RoomSnapshot }) => this.acceptEventSnapshot(event));
     connection.on('MemberLeft', (event: { snapshot?: RoomSnapshot }) => this.acceptEventSnapshot(event));
     connection.on('ReadyChanged', (event: { snapshot?: RoomSnapshot }) => this.acceptEventSnapshot(event));
@@ -95,6 +97,24 @@ export class RoomConnection {
     if (event.snapshot) {
       this.callbacks.onSnapshot(event.snapshot);
     }
+  }
+
+  private acceptNarrativeChanged(event: unknown): void {
+    if (typeof event !== 'object' || event === null) {
+      return;
+    }
+
+    const rawRoomId = (event as Record<string, unknown>).roomId;
+    if (typeof rawRoomId !== 'string') {
+      return;
+    }
+
+    const roomId = rawRoomId.trim();
+    if (!roomId || roomId !== rawRoomId) {
+      return;
+    }
+
+    this.callbacks.onNarrativeChanged?.({ roomId });
   }
 
   private async reattachAfterTransportReconnect(): Promise<void> {

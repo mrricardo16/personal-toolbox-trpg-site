@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_NARRATIVE_ACTION_BYTES,
   MAX_RETAINED_NARRATIVE_ENTRIES,
   type AiNarrativeEntrySnapshot,
   type AiNarrativeSnapshot,
+  type NarrativeBatchSnapshot,
+  type NarrativeViewSnapshot,
 } from '../contracts/narrative';
 import {
   areNarrativeSnapshotsEqual,
+  isValidNarrativeBatch,
   isValidNarrativeSnapshot,
+  isValidNarrativeView,
+  measureNarrativeActionBytes,
   shouldAcceptNarrativeSnapshot,
+  shouldAcceptNarrativeView,
 } from './narrativeSnapshot';
 
 function makeEntry(
@@ -126,5 +133,133 @@ describe('narrative snapshot guard', () => {
       expect(isValidNarrativeSnapshot(candidate)).toBe(false);
       expect(shouldAcceptNarrativeSnapshot(null, candidate as AiNarrativeSnapshot, 'room-1')).toBe(false);
     }
+  });
+});
+
+function makeBatch(overrides: Partial<NarrativeBatchSnapshot> = {}): NarrativeBatchSnapshot {
+  return {
+    state: 'idle',
+    baseRevision: 0,
+    declarationCount: 0,
+    hasSubmitted: false,
+    canSubmit: true,
+    canGenerate: false,
+    ...overrides,
+  };
+}
+
+function makeView(
+  gameRevision: number,
+  sequence: number,
+  entries: AiNarrativeEntrySnapshot[],
+  batchOverrides: Partial<NarrativeBatchSnapshot> = {},
+  roomId = 'room-1',
+): NarrativeViewSnapshot {
+  return {
+    roomId,
+    gameRevision,
+    history: makeSnapshot(sequence, entries, roomId),
+    batch: makeBatch(batchOverrides),
+  };
+}
+
+describe('narrative view guard and UTF-8 action byte measurement', () => {
+  it('measures exact UTF-8 byte lengths for ASCII, multi-byte CJK, and 4-byte emoji', () => {
+    expect(MAX_NARRATIVE_ACTION_BYTES).toBe(1024);
+    expect(measureNarrativeActionBytes('a'.repeat(1024))).toBe(1024);
+    expect(measureNarrativeActionBytes('a'.repeat(1025))).toBe(1025);
+    expect(measureNarrativeActionBytes('查'.repeat(341) + 'a')).toBe(1024);
+    expect(measureNarrativeActionBytes('查'.repeat(342))).toBe(1026);
+    expect(measureNarrativeActionBytes('🔍'.repeat(256))).toBe(1024);
+    expect(measureNarrativeActionBytes('🔍'.repeat(256) + 'a')).toBe(1025);
+  });
+
+  it('allows same-sequence batch updates while enforcing monotonic gameRevision and history sequence', () => {
+    const initial = makeView(3, 1, [makeEntry(1)], {
+      state: 'idle',
+      baseRevision: 0,
+      declarationCount: 0,
+      hasSubmitted: false,
+      canSubmit: true,
+      canGenerate: false,
+    });
+    const collectingSameSequence = makeView(3, 1, [makeEntry(1)], {
+      state: 'collecting',
+      baseRevision: 3,
+      declarationCount: 1,
+      hasSubmitted: true,
+      canSubmit: false,
+      canGenerate: true,
+    });
+    const generatingSameSequence = makeView(3, 1, [makeEntry(1)], {
+      state: 'generating',
+      baseRevision: 3,
+      declarationCount: 1,
+      hasSubmitted: true,
+      canSubmit: false,
+      canGenerate: false,
+    });
+    const nextSequenceSameRev = makeView(3, 2, [makeEntry(1), makeEntry(2)], {
+      state: 'idle',
+      baseRevision: 0,
+      declarationCount: 0,
+      hasSubmitted: false,
+      canSubmit: true,
+      canGenerate: false,
+    });
+    const higherGameRevSameSequence = makeView(4, 2, [makeEntry(1), makeEntry(2)], {
+      state: 'idle',
+      baseRevision: 0,
+      declarationCount: 0,
+      hasSubmitted: false,
+      canSubmit: true,
+      canGenerate: false,
+    });
+
+    expect(shouldAcceptNarrativeView(null, initial, 'room-1')).toBe(true);
+    expect(shouldAcceptNarrativeView(initial, collectingSameSequence, 'room-1')).toBe(true);
+    expect(shouldAcceptNarrativeView(collectingSameSequence, generatingSameSequence, 'room-1')).toBe(true);
+    expect(shouldAcceptNarrativeView(generatingSameSequence, nextSequenceSameRev, 'room-1')).toBe(true);
+    expect(shouldAcceptNarrativeView(nextSequenceSameRev, higherGameRevSameSequence, 'room-1')).toBe(true);
+  });
+
+  it('rejects lower gameRevision, lower history sequence, equal conflicting history, wrong room, and malformed views', () => {
+    const current = makeView(4, 2, [makeEntry(1), makeEntry(2)], {
+      state: 'collecting',
+      baseRevision: 4,
+      declarationCount: 1,
+      hasSubmitted: true,
+      canSubmit: false,
+      canGenerate: true,
+    });
+
+    const olderGameRevHigherSeq = makeView(3, 3, [makeEntry(1), makeEntry(2), makeEntry(3)]);
+    const higherGameRevOlderSeq = makeView(5, 1, [makeEntry(1)]);
+    const equalConflictingText = makeView(4, 2, [
+      makeEntry(1),
+      makeEntry(2, { narrative: 'Altered text at same sequence' }),
+    ]);
+    const equalConflictingRequestId = makeView(5, 2, [
+      makeEntry(1),
+      makeEntry(2, { requestId: '99999999-e29b-41d4-a716-000000000002' }),
+    ]);
+    const wrongRoom = makeView(5, 3, [makeEntry(1), makeEntry(2), makeEntry(3)], {}, 'room-2');
+    const mismatchedHistoryRoom: NarrativeViewSnapshot = {
+      ...current,
+      history: makeSnapshot(2, [makeEntry(1), makeEntry(2)], 'room-2'),
+    };
+
+    expect(shouldAcceptNarrativeView(current, olderGameRevHigherSeq, 'room-1')).toBe(false);
+    expect(shouldAcceptNarrativeView(current, higherGameRevOlderSeq, 'room-1')).toBe(false);
+    expect(shouldAcceptNarrativeView(current, equalConflictingText, 'room-1')).toBe(false);
+    expect(shouldAcceptNarrativeView(current, equalConflictingRequestId, 'room-1')).toBe(false);
+    expect(shouldAcceptNarrativeView(current, wrongRoom, 'room-1')).toBe(false);
+    expect(isValidNarrativeView(mismatchedHistoryRoom)).toBe(false);
+    expect(shouldAcceptNarrativeView(null, mismatchedHistoryRoom, 'room-1')).toBe(false);
+
+    expect(isValidNarrativeBatch({ state: 'unknown', baseRevision: 0, declarationCount: 0, hasSubmitted: false, canSubmit: false, canGenerate: false })).toBe(false);
+    expect(isValidNarrativeBatch({ state: 'idle', baseRevision: -1, declarationCount: 0, hasSubmitted: false, canSubmit: false, canGenerate: false })).toBe(false);
+    expect(isValidNarrativeBatch({ state: 'idle', baseRevision: 0, declarationCount: -1, hasSubmitted: false, canSubmit: false, canGenerate: false })).toBe(false);
+    expect(isValidNarrativeView({ ...current, gameRevision: 0 })).toBe(false);
   });
 });

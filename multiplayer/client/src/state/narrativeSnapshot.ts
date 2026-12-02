@@ -2,7 +2,15 @@ import {
   MAX_RETAINED_NARRATIVE_ENTRIES,
   type AiNarrativeEntrySnapshot,
   type AiNarrativeSnapshot,
+  type NarrativeBatchSnapshot,
+  type NarrativeViewSnapshot,
 } from '../contracts/narrative';
+
+const narrativeTextEncoder = new TextEncoder();
+
+export function measureNarrativeActionBytes(text: string): number {
+  return narrativeTextEncoder.encode(text).byteLength;
+}
 
 function isNonEmptyTrimmedString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.trim() === value;
@@ -129,6 +137,84 @@ export function shouldAcceptNarrativeSnapshot(
   if (next.sequence <= current.sequence) {
     // Reject older sequences, reject equal-sequence conflicts, and no-op identical snapshots.
     return false;
+  }
+
+  return true;
+}
+
+export function isValidNarrativeBatch(value: unknown): value is NarrativeBatchSnapshot {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+
+  const candidate = value as Record<string, unknown>;
+  const validState =
+    candidate.state === 'idle'
+    || candidate.state === 'collecting'
+    || candidate.state === 'generating';
+
+  return (
+    validState
+    && typeof candidate.baseRevision === 'number'
+    && Number.isSafeInteger(candidate.baseRevision)
+    && candidate.baseRevision >= 0
+    && typeof candidate.declarationCount === 'number'
+    && Number.isSafeInteger(candidate.declarationCount)
+    && candidate.declarationCount >= 0
+    && typeof candidate.hasSubmitted === 'boolean'
+    && typeof candidate.canSubmit === 'boolean'
+    && typeof candidate.canGenerate === 'boolean'
+  );
+}
+
+export function isValidNarrativeView(value: unknown): value is NarrativeViewSnapshot {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+
+  const candidate = value as Record<string, unknown>;
+  return (
+    isNonEmptyTrimmedString(candidate.roomId)
+    && typeof candidate.gameRevision === 'number'
+    && Number.isSafeInteger(candidate.gameRevision)
+    && candidate.gameRevision >= 1
+    && isValidNarrativeSnapshot(candidate.history)
+    && candidate.history.roomId === candidate.roomId
+    && isValidNarrativeBatch(candidate.batch)
+  );
+}
+
+export function shouldAcceptNarrativeView(
+  current: NarrativeViewSnapshot | null,
+  next: NarrativeViewSnapshot,
+  roomId: string,
+): boolean {
+  if (!isNonEmptyTrimmedString(roomId) || !isValidNarrativeView(next)) {
+    return false;
+  }
+
+  if (next.roomId !== roomId) {
+    return false;
+  }
+
+  if (current === null) {
+    return true;
+  }
+
+  if (!isValidNarrativeView(current) || current.roomId !== roomId) {
+    return false;
+  }
+
+  if (next.gameRevision < current.gameRevision) {
+    return false;
+  }
+
+  if (next.history.sequence < current.history.sequence) {
+    return false;
+  }
+
+  if (next.history.sequence === current.history.sequence) {
+    return areNarrativeSnapshotsEqual(current.history, next.history);
   }
 
   return true;

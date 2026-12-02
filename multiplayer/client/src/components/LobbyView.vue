@@ -1,10 +1,22 @@
 <script setup lang="ts">
-import { ref, toRefs, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, toRefs, watch } from 'vue';
+import {
+  MAX_NARRATIVE_ACTION_BYTES,
+  type AiNarrativeSafeStatus,
+  type NarrativeBatchState,
+  type NarrativeViewSnapshot,
+} from '../contracts/narrative';
 import type { GameSnapshot, InvestigationActionSnapshot, InvestigationExitSnapshot, PlayerSnapshot, RoomSnapshot, StartCombatRequest } from '../contracts/rooms';
 import type { RoomConnectionStatus } from '../realtime/roomConnection';
 import { RoomsApi } from '../api/rooms';
+import AiNarrativePanel from './AiNarrativePanel.vue';
 import HostAiConfigPanel from './HostAiConfigPanel.vue';
 import { ApiRequestError, safeApiMessage } from '../api/client';
+import {
+  isValidNarrativeView,
+  measureNarrativeActionBytes,
+  shouldAcceptNarrativeView,
+} from '../state/narrativeSnapshot';
 
 const props = defineProps<{
   room: RoomSnapshot;
@@ -15,6 +27,7 @@ const props = defineProps<{
   connectionStatus: RoomConnectionStatus;
   api: RoomsApi;
   token: string;
+  narrativeRefreshKey?: number;
 }>();
 const { room, gameSnapshot, currentPlayerId, api, token } = toRefs(props);
 
@@ -324,6 +337,491 @@ function respondToCombat(props: { room: RoomSnapshot; api: RoomsApi; token: stri
   if (!exchangeId) return Promise.resolve();
   return submitCombatIntent(props, () => props.api.respondToCombat(props.room.roomId, props.token, { expectedGameRevision: snapshot.revision, exchangeId, response }));
 }
+
+const narrativeView = ref<NarrativeViewSnapshot | null>(null);
+const narrativeBusy = ref(false);
+const narrativeGenerating = ref(false);
+const narrativeError = ref('');
+const narrativePanelStatus = ref<AiNarrativeSafeStatus | null>(null);
+const narrativeActionText = ref('');
+
+let narrativeUnmounted = false;
+let narrativeGeneration = 0;
+let narrativeRequestOrder = 0;
+let narrativeLastAppliedOrder = 0;
+let narrativeRefreshPromise: Promise<boolean> | null = null;
+let narrativeRefreshGeneration = 0;
+let narrativeRefreshQueued = false;
+let narrativePreserveStatusOnRefresh = false;
+let narrativeRecoveredGameRevision = 0;
+
+const isHost = computed(() => room.value.hostPlayerId === currentPlayerId.value);
+const ownCharacter = computed(() =>
+  gameSnapshot.value?.characters.find((character) => character.ownerPlayerId === currentPlayerId.value) ?? null,
+);
+const narrativeActionByteCount = computed(() => measureNarrativeActionBytes(narrativeActionText.value));
+const isNarrativeActionOverLimit = computed(() => narrativeActionByteCount.value > MAX_NARRATIVE_ACTION_BYTES);
+const isNarrativeActionTrimmedEmpty = computed(() => narrativeActionText.value.trim().length === 0);
+const isNarrativePanelBusy = computed(() =>
+  narrativeGenerating.value || narrativeView.value?.batch.state === 'generating',
+);
+const canSubmitNarrativeAction = computed(() =>
+  narrativeView.value !== null
+  && narrativeView.value.batch.canSubmit
+  && ownCharacter.value !== null
+  && !narrativeBusy.value
+  && !isNarrativeActionTrimmedEmpty.value
+  && !isNarrativeActionOverLimit.value,
+);
+const canHostGenerateNarrative = computed(() =>
+  isHost.value
+  && narrativeView.value !== null
+  && narrativeView.value.batch.canGenerate
+  && !narrativeBusy.value,
+);
+
+function narrativeBatchStateLabel(state: NarrativeBatchState): string {
+  switch (state) {
+    case 'idle':
+      return 'Idle';
+    case 'collecting':
+      return 'Collecting public actions';
+    case 'generating':
+      return 'Generating narration';
+  }
+}
+
+function isGameInitializedForRoom(): boolean {
+  return gameSnapshot.value !== null && gameSnapshot.value.roomId === room.value.roomId;
+}
+
+function isCurrentNarrativeContext(
+  expectedGeneration: number,
+  expectedRoomId: string,
+  expectedToken: string,
+): boolean {
+  return !narrativeUnmounted
+    && expectedGeneration === narrativeGeneration
+    && room.value.roomId === expectedRoomId
+    && token.value === expectedToken
+    && isGameInitializedForRoom();
+}
+
+function clearNarrativeState(clearDraft: boolean): void {
+  narrativeGeneration += 1;
+  narrativeRequestOrder = 0;
+  narrativeLastAppliedOrder = 0;
+  narrativeRefreshQueued = false;
+  narrativePreserveStatusOnRefresh = false;
+  narrativeRecoveredGameRevision = 0;
+  narrativeView.value = null;
+  narrativeBusy.value = false;
+  narrativeGenerating.value = false;
+  narrativeError.value = '';
+  narrativePanelStatus.value = null;
+  if (clearDraft) {
+    narrativeActionText.value = '';
+  }
+}
+
+function applyAuthorizedNarrativeView(
+  view: NarrativeViewSnapshot,
+  expectedRoomId: string,
+  order: number,
+): boolean {
+  if (order < narrativeLastAppliedOrder) {
+    return false;
+  }
+
+  if (!shouldAcceptNarrativeView(narrativeView.value, view, expectedRoomId)) {
+    return false;
+  }
+
+  narrativeView.value = view;
+  narrativeLastAppliedOrder = order;
+  return true;
+}
+
+function applySafeNarrativeError(
+  error: unknown,
+  operation: 'read' | 'declare' | 'generate',
+  refreshedAfterFailure = false,
+): void {
+  if (error instanceof ApiRequestError) {
+    switch (error.serverCode) {
+      case 'narrative_invalid_intent':
+        narrativePanelStatus.value = null;
+        narrativeError.value = 'Public action was rejected as invalid. Check your text and try again.';
+        return;
+      case 'narrative_stale_revision':
+      case 'stale_game_revision':
+        narrativePanelStatus.value = 'stale';
+        narrativeError.value = 'Game state changed; review the current state and try again.';
+        return;
+      case 'narrative_not_eligible':
+        narrativePanelStatus.value = null;
+        narrativeError.value = 'You are not currently eligible for this narration action.';
+        return;
+      case 'narrative_already_submitted':
+        narrativePanelStatus.value = null;
+        narrativeError.value = 'Your character has already submitted an action for the current batch.';
+        return;
+      case 'narrative_busy':
+        narrativePanelStatus.value = null;
+        narrativeError.value = 'A narration request is already in progress.';
+        return;
+      case 'narrative_unavailable':
+        narrativePanelStatus.value = 'unavailable';
+        narrativeError.value = '';
+        return;
+      case 'narrative_rejected':
+        narrativePanelStatus.value = 'rejected';
+        narrativeError.value = '';
+        return;
+      case 'narrative_failed':
+        narrativePanelStatus.value = 'failed';
+        narrativeError.value = '';
+        return;
+    }
+  }
+
+  if (refreshedAfterFailure) {
+    narrativePanelStatus.value = operation === 'generate' ? 'failed' : null;
+    narrativeError.value = operation === 'generate'
+      ? 'Narration request could not be confirmed; refreshed the current narrative state.'
+      : 'Action declaration could not be confirmed; refreshed the current narrative state.';
+    return;
+  }
+
+  narrativePanelStatus.value = operation === 'generate' ? 'failed' : null;
+  narrativeError.value = safeApiMessage(error);
+}
+
+function requestNarrativeRefresh(options?: { preserveStatus?: boolean }): Promise<boolean> {
+  if (narrativeUnmounted || !isGameInitializedForRoom() || typeof api.value.getNarrative !== 'function') {
+    return Promise.resolve(false);
+  }
+
+  if (options?.preserveStatus) {
+    narrativePreserveStatusOnRefresh = true;
+  }
+
+  const myGen = narrativeGeneration;
+  if (narrativeRefreshPromise !== null && narrativeRefreshGeneration === myGen) {
+    narrativeRefreshQueued = true;
+    return narrativeRefreshPromise;
+  }
+
+  narrativeRefreshGeneration = myGen;
+  let run: Promise<boolean> | null = null;
+  run = (async (): Promise<boolean> => {
+    let lastAttemptSucceeded = false;
+    try {
+      let shouldRun = true;
+      while (shouldRun) {
+        shouldRun = false;
+        narrativeRefreshQueued = false;
+
+        const targetRoomId = room.value.roomId;
+        const targetToken = token.value;
+        const targetApi = api.value;
+        if (
+          !isCurrentNarrativeContext(myGen, targetRoomId, targetToken)
+          || typeof targetApi.getNarrative !== 'function'
+        ) {
+          return false;
+        }
+
+        const myOrder = ++narrativeRequestOrder;
+        try {
+          const view = await targetApi.getNarrative(targetRoomId, targetToken);
+          if (!isCurrentNarrativeContext(myGen, targetRoomId, targetToken)) {
+            return false;
+          }
+
+          applyAuthorizedNarrativeView(view, targetRoomId, myOrder);
+          lastAttemptSucceeded = true;
+          if (narrativePreserveStatusOnRefresh) {
+            narrativePreserveStatusOnRefresh = false;
+          } else {
+            narrativeError.value = '';
+            narrativePanelStatus.value = null;
+          }
+        } catch (error) {
+          if (!isCurrentNarrativeContext(myGen, targetRoomId, targetToken)) {
+            return false;
+          }
+
+          lastAttemptSucceeded = false;
+          narrativePreserveStatusOnRefresh = false;
+          applySafeNarrativeError(error, 'read', false);
+        }
+
+        if (
+          narrativeRefreshQueued
+          && !narrativeUnmounted
+          && myGen === narrativeGeneration
+          && isGameInitializedForRoom()
+        ) {
+          shouldRun = true;
+        }
+      }
+      return lastAttemptSucceeded;
+    } finally {
+      if (run !== null && narrativeRefreshPromise === run) {
+        narrativeRefreshPromise = null;
+      }
+    }
+  })();
+
+  narrativeRefreshPromise = run;
+  return run;
+}
+
+async function handleNarrativeMutationError(
+  error: unknown,
+  operation: 'declare' | 'generate',
+  targetApi: RoomsApi,
+  targetRoomId: string,
+  targetToken: string,
+  myGen: number,
+): Promise<void> {
+  const isStale = error instanceof ApiRequestError
+    && (error.serverCode === 'narrative_stale_revision' || error.serverCode === 'stale_game_revision');
+  const isTransportOrServer =
+    (error instanceof ApiRequestError && (error.status === 0 || error.status >= 500))
+    || !(error instanceof ApiRequestError);
+
+  if (!isStale && !isTransportOrServer) {
+    applySafeNarrativeError(error, operation, false);
+    return;
+  }
+
+  applySafeNarrativeError(error, operation, true);
+
+  const refreshedNarrative = await requestNarrativeRefresh({ preserveStatus: true });
+  if (!isCurrentNarrativeContext(myGen, targetRoomId, targetToken)) {
+    return;
+  }
+
+  if (isStale && typeof targetApi.getGame === 'function') {
+    const currentGameRev = gameSnapshot.value?.revision ?? 0;
+    const reportedRev = error instanceof ApiRequestError ? error.currentGameRevision : undefined;
+    const refreshedNarrativeRev = narrativeView.value?.gameRevision ?? 0;
+    const needsGameRefresh = reportedRev !== undefined
+      ? reportedRev > currentGameRev || refreshedNarrativeRev > currentGameRev
+      : !refreshedNarrative || refreshedNarrativeRev > currentGameRev;
+
+    if (needsGameRefresh) {
+      try {
+        const freshGame = await targetApi.getGame(targetRoomId, targetToken);
+        if (!isCurrentNarrativeContext(myGen, targetRoomId, targetToken)) {
+          return;
+        }
+        if (refreshedNarrative && narrativeView.value?.gameRevision === freshGame.revision) {
+          narrativeRecoveredGameRevision = freshGame.revision;
+        }
+        emit('gameSnapshot', freshGame);
+      } catch (refreshError) {
+        if (!isCurrentNarrativeContext(myGen, targetRoomId, targetToken)) {
+          return;
+        }
+        narrativeError.value = safeApiMessage(refreshError);
+      }
+    }
+  }
+}
+
+async function submitNarrativeAction(): Promise<void> {
+  if (narrativeBusy.value || !isGameInitializedForRoom()) {
+    return;
+  }
+
+  const currentView = narrativeView.value;
+  const character = ownCharacter.value;
+  if (!currentView || !currentView.batch.canSubmit || !character) {
+    return;
+  }
+
+  const rawText = narrativeActionText.value;
+  const trimmedText = rawText.trim();
+  if (!trimmedText) {
+    narrativeError.value = 'Enter a public action before submitting.';
+    return;
+  }
+
+  if (measureNarrativeActionBytes(rawText) > MAX_NARRATIVE_ACTION_BYTES) {
+    narrativeError.value = 'Public action must be 1024 UTF-8 bytes or fewer.';
+    return;
+  }
+
+  const targetRoomId = room.value.roomId;
+  const targetToken = token.value;
+  const targetApi = api.value;
+  if (typeof targetApi.declareNarrativeAction !== 'function') {
+    return;
+  }
+
+  const myGen = narrativeGeneration;
+  const myOrder = ++narrativeRequestOrder;
+  narrativeBusy.value = true;
+  narrativeError.value = '';
+  narrativePanelStatus.value = null;
+
+  try {
+    const updated = await targetApi.declareNarrativeAction(targetRoomId, targetToken, {
+      expectedGameRevision: currentView.gameRevision,
+      characterId: character.characterId,
+      actionText: trimmedText,
+    });
+    if (!isCurrentNarrativeContext(myGen, targetRoomId, targetToken)) {
+      return;
+    }
+
+    if (isValidNarrativeView(updated) && updated.roomId === targetRoomId) {
+      applyAuthorizedNarrativeView(updated, targetRoomId, myOrder);
+      narrativeActionText.value = '';
+      narrativeError.value = '';
+      narrativePanelStatus.value = null;
+    }
+  } catch (error) {
+    if (!isCurrentNarrativeContext(myGen, targetRoomId, targetToken)) {
+      return;
+    }
+    await handleNarrativeMutationError(error, 'declare', targetApi, targetRoomId, targetToken, myGen);
+  } finally {
+    if (!narrativeUnmounted && myGen === narrativeGeneration) {
+      narrativeBusy.value = false;
+    }
+  }
+}
+
+async function triggerHostGenerateNarrative(): Promise<void> {
+  if (narrativeBusy.value || !isHost.value || !isGameInitializedForRoom()) {
+    return;
+  }
+
+  const currentView = narrativeView.value;
+  if (!currentView || !currentView.batch.canGenerate) {
+    return;
+  }
+
+  const targetRoomId = room.value.roomId;
+  const targetToken = token.value;
+  const targetApi = api.value;
+  if (typeof targetApi.generateNarrative !== 'function') {
+    return;
+  }
+
+  const myGen = narrativeGeneration;
+  const myOrder = ++narrativeRequestOrder;
+  narrativeBusy.value = true;
+  narrativeGenerating.value = true;
+  narrativeError.value = '';
+  narrativePanelStatus.value = null;
+
+  try {
+    const updated = await targetApi.generateNarrative(targetRoomId, targetToken, {
+      expectedGameRevision: currentView.gameRevision,
+    });
+    if (!isCurrentNarrativeContext(myGen, targetRoomId, targetToken)) {
+      return;
+    }
+
+    if (isValidNarrativeView(updated) && updated.roomId === targetRoomId) {
+      applyAuthorizedNarrativeView(updated, targetRoomId, myOrder);
+      narrativeError.value = '';
+      narrativePanelStatus.value = null;
+    }
+  } catch (error) {
+    if (!isCurrentNarrativeContext(myGen, targetRoomId, targetToken)) {
+      return;
+    }
+    await handleNarrativeMutationError(error, 'generate', targetApi, targetRoomId, targetToken, myGen);
+  } finally {
+    if (!narrativeUnmounted && myGen === narrativeGeneration) {
+      narrativeBusy.value = false;
+      narrativeGenerating.value = false;
+    }
+  }
+}
+
+watch(
+  () => [
+    room.value.roomId,
+    token.value,
+    isGameInitializedForRoom(),
+    room.value.revision,
+    gameSnapshot.value?.revision ?? 0,
+    props.connectionStatus === 'connected',
+    props.narrativeRefreshKey ?? 0,
+  ] as const,
+  (next, prev) => {
+    const [nextRoomId, nextToken, nextInitialized, nextRoomRev, nextGameRev, nextConnected, nextKey] = next;
+    const prevRoomId = prev?.[0];
+    const prevToken = prev?.[1];
+    const prevInitialized = prev?.[2];
+    const prevRoomRev = prev?.[3];
+    const prevGameRev = prev?.[4];
+    const prevConnected = prev?.[5];
+    const prevKey = prev?.[6];
+
+    const roomChanged = prev !== undefined && nextRoomId !== prevRoomId;
+    const tokenChanged = prev !== undefined && nextToken !== prevToken;
+    const initializedChanged = prev !== undefined && nextInitialized !== prevInitialized;
+
+    if (roomChanged || tokenChanged || !nextInitialized) {
+      clearNarrativeState(roomChanged || !nextInitialized);
+    }
+
+    if (!nextInitialized) {
+      return;
+    }
+
+    if (prev === undefined) {
+      void requestNarrativeRefresh();
+      return;
+    }
+
+    const reconnected = !prevConnected && nextConnected;
+    const onlyRecoveredGameRevChanged =
+      !roomChanged
+      && !tokenChanged
+      && !initializedChanged
+      && nextRoomRev === prevRoomRev
+      && !reconnected
+      && nextKey === prevKey
+      && nextGameRev !== prevGameRev
+      && narrativeRecoveredGameRevision > 0
+      && nextGameRev === narrativeRecoveredGameRevision;
+
+    if (onlyRecoveredGameRevChanged) {
+      narrativeRecoveredGameRevision = 0;
+      return;
+    }
+
+    narrativeRecoveredGameRevision = 0;
+
+    const shouldRefresh =
+      roomChanged
+      || tokenChanged
+      || initializedChanged
+      || nextRoomRev !== prevRoomRev
+      || nextGameRev !== prevGameRev
+      || reconnected
+      || nextKey !== prevKey;
+
+    if (shouldRefresh) {
+      void requestNarrativeRefresh();
+    }
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(() => {
+  narrativeUnmounted = true;
+  clearNarrativeState(true);
+});
 </script>
 
 <template>
@@ -490,5 +988,190 @@ function respondToCombat(props: { room: RoomSnapshot; api: RoomsApi; token: stri
       </template>
       <p v-if="gameError" class="error-banner" role="alert">{{ gameError }}</p>
     </section>
+
+    <section
+      v-if="gameSnapshot && gameSnapshot.roomId === room.roomId"
+      class="narrative-workspace"
+      data-testid="narrative-workspace"
+    >
+      <AiNarrativePanel
+        :snapshot="narrativeView?.history ?? null"
+        :busy="isNarrativePanelBusy"
+        :status="narrativePanelStatus"
+      />
+
+      <section class="card narrative-controls-card" data-testid="narrative-batch-panel">
+        <div class="section-heading">
+          <div>
+            <p class="card-kicker">PUBLIC ACTION BATCH</p>
+            <h2>Public narration actions</h2>
+          </div>
+          <span
+            v-if="narrativeView"
+            class="revision-stamp"
+            data-testid="narrative-batch-state"
+          >
+            {{ narrativeBatchStateLabel(narrativeView.batch.state) }}
+          </span>
+        </div>
+
+        <template v-if="narrativeView">
+          <div class="narrative-batch-meta">
+            <span data-testid="narrative-batch-count">
+              {{ narrativeView.batch.declarationCount }} submitted
+            </span>
+            <span
+              v-if="narrativeView.batch.hasSubmitted"
+              class="narrative-submitted-badge"
+              data-testid="narrative-batch-submitted"
+            >
+              Your action is recorded for this batch.
+            </span>
+          </div>
+
+          <form
+            v-if="ownCharacter"
+            class="narrative-form"
+            data-testid="narrative-declare-form"
+            @submit.prevent="submitNarrativeAction"
+          >
+            <label for="narrative-action-input">
+              Public action for {{ ownCharacter.name }}
+              <span class="label-note">visible to the whole table</span>
+            </label>
+            <p class="muted-copy narrative-public-note">
+              Shared publicly with the room and AI Keeper narration context. Do not enter private clues you intend to keep hidden.
+            </p>
+            <textarea
+              id="narrative-action-input"
+              v-model="narrativeActionText"
+              class="narrative-textarea"
+              data-testid="narrative-action-input"
+              rows="3"
+              :disabled="narrativeBusy || !narrativeView.batch.canSubmit"
+              placeholder="Describe your investigator's public action..."
+            />
+            <p
+              class="narrative-byte-counter"
+              :class="{ over: isNarrativeActionOverLimit }"
+              data-testid="narrative-action-bytes"
+            >
+              {{ narrativeActionByteCount }} / {{ MAX_NARRATIVE_ACTION_BYTES }} UTF-8 bytes
+            </p>
+            <p
+              v-if="isNarrativeActionOverLimit"
+              class="error-banner"
+              role="alert"
+              data-testid="narrative-action-limit-error"
+            >
+              Public action must be 1024 UTF-8 bytes or fewer.
+            </p>
+            <button
+              class="secondary-button narrative-submit-button"
+              data-testid="narrative-declare-submit"
+              type="submit"
+              :disabled="!canSubmitNarrativeAction"
+            >
+              Submit public action <span>→</span>
+            </button>
+          </form>
+
+          <p
+            v-else
+            class="muted-copy narrative-no-character"
+            data-testid="narrative-no-character"
+          >
+            Only players controlling an investigator character can submit public actions.
+          </p>
+
+          <button
+            v-if="isHost"
+            class="primary-button narrative-generate-button"
+            data-testid="narrative-generate-button"
+            type="button"
+            :disabled="!canHostGenerateNarrative"
+            @click="triggerHostGenerateNarrative"
+          >
+            Generate Keeper narration <span>↗</span>
+          </button>
+        </template>
+
+        <p
+          v-if="narrativeError"
+          class="error-banner"
+          role="alert"
+          data-testid="narrative-error"
+        >
+          {{ narrativeError }}
+        </p>
+      </section>
+    </section>
   </main>
 </template>
+
+<style scoped>
+.narrative-controls-card {
+  margin-top: 20px;
+  padding: clamp(22px, 4vw, 34px);
+}
+
+.narrative-batch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 16px;
+  color: var(--muted, #647174);
+  font: 600 12px/1.3 "SFMono-Regular", Consolas, monospace;
+}
+
+.narrative-submitted-badge {
+  color: var(--green, #2d855e);
+}
+
+.narrative-public-note {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+
+.narrative-textarea {
+  width: 100%;
+  border: 1px solid var(--line, #d6d5c9);
+  border-radius: 8px;
+  padding: 12px 14px;
+  color: var(--ink, #202b2d);
+  background: #fffefa;
+  font: inherit;
+  resize: vertical;
+}
+
+.narrative-textarea:focus-visible {
+  outline: 3px solid #f0a267;
+  outline-offset: 3px;
+}
+
+.narrative-byte-counter {
+  margin: 8px 0 0;
+  color: var(--muted, #647174);
+  font: 600 11px/1.2 "SFMono-Regular", Consolas, monospace;
+  text-align: right;
+}
+
+.narrative-byte-counter.over {
+  color: var(--red, #a33f3f);
+}
+
+.narrative-no-character {
+  margin: 16px 0 0;
+  font-size: 14px;
+}
+
+.narrative-submit-button {
+  margin-top: 16px;
+}
+
+.narrative-generate-button {
+  margin-top: 18px;
+}
+</style>

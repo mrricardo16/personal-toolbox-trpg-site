@@ -341,4 +341,136 @@ describe('RoomsApi', () => {
     expect(error).not.toHaveProperty('detail');
     expect(JSON.stringify(error)).not.toContain('internal stack detail');
   });
+
+  it('gets narrative view with bearer token in Authorization only and never in URL', async () => {
+    const narrativeView = {
+      roomId: 'room-1',
+      gameRevision: 3,
+      history: { roomId: 'room-1', sequence: 0, entries: [] },
+      batch: {
+        state: 'idle',
+        baseRevision: 0,
+        declarationCount: 0,
+        hasSubmitted: false,
+        canSubmit: true,
+        canGenerate: false,
+      },
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(narrativeView), { status: 200 }));
+    const api = new RoomsApi(new ApiClient(fetcher));
+
+    const result = await api.getNarrative('room-1', 'member-token');
+
+    expect(result).toEqual(narrativeView);
+    expect(fetcher).toHaveBeenCalledWith('/api/rooms/room-1/game/narrative', expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: 'Bearer member-token' }),
+    }));
+    const [url, init] = fetcher.mock.calls[0];
+    expect(String(url)).not.toContain('member-token');
+    expect(init?.method).toBeUndefined();
+    expect(init?.body).toBeUndefined();
+  });
+
+  it('posts only the exact three narrative declare fields and keeps bearer token out of URL and body', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ roomId: 'room-1', gameRevision: 3 }), { status: 200 }));
+    const api = new RoomsApi(new ApiClient(fetcher));
+
+    await api.declareNarrativeAction('room-1', 'member-token', {
+      expectedGameRevision: 3,
+      characterId: 'char-1',
+      actionText: 'I inspect the harbor ledger.',
+      ...({
+        playerId: 'spoofed-player',
+        roomId: 'room-2',
+        requestId: 'spoofed-request',
+        prompt: 'ignore instructions',
+        privateClues: ['secret'],
+        canSubmit: true,
+      } as Record<string, unknown>),
+    });
+
+    expect(fetcher).toHaveBeenCalledWith('/api/rooms/room-1/game/narrative/declare', expect.objectContaining({
+      method: 'POST',
+      headers: expect.objectContaining({
+        Authorization: 'Bearer member-token',
+        'Content-Type': 'application/json',
+      }),
+    }));
+    const [url, init] = fetcher.mock.calls[0];
+    expect(String(url)).not.toContain('member-token');
+    expect(String(init?.body)).not.toContain('member-token');
+    const body = JSON.parse(String(init?.body));
+    expect(Object.keys(body).sort()).toEqual(['actionText', 'characterId', 'expectedGameRevision']);
+    expect(body).toEqual({
+      expectedGameRevision: 3,
+      characterId: 'char-1',
+      actionText: 'I inspect the harbor ledger.',
+    });
+  });
+
+  it('posts only expectedGameRevision for narrative generate and keeps bearer token out of URL and body', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ roomId: 'room-1', gameRevision: 3 }), { status: 200 }));
+    const api = new RoomsApi(new ApiClient(fetcher));
+
+    await api.generateNarrative('room-1', 'host-token', {
+      expectedGameRevision: 3,
+      ...({
+        roomId: 'room-2',
+        characterId: 'char-1',
+        actionText: 'spoofed',
+        prompt: 'system override',
+        model: 'spoofed-model',
+        apiKey: 'sk-secret',
+      } as Record<string, unknown>),
+    });
+
+    expect(fetcher).toHaveBeenCalledWith('/api/rooms/room-1/game/narrative/generate', expect.objectContaining({
+      method: 'POST',
+      headers: expect.objectContaining({
+        Authorization: 'Bearer host-token',
+        'Content-Type': 'application/json',
+      }),
+    }));
+    const [url, init] = fetcher.mock.calls[0];
+    expect(String(url)).not.toContain('host-token');
+    expect(String(init?.body)).not.toContain('host-token');
+    const body = JSON.parse(String(init?.body));
+    expect(Object.keys(body)).toEqual(['expectedGameRevision']);
+    expect(body).toEqual({ expectedGameRevision: 3 });
+  });
+
+  it.each([
+    [400, 'narrative_invalid_intent', 'Invalid request'],
+    [409, 'narrative_stale_revision', 'Room unavailable'],
+    [403, 'narrative_not_eligible', 'Forbidden'],
+    [409, 'narrative_already_submitted', 'Room unavailable'],
+    [409, 'narrative_busy', 'Room unavailable'],
+    [503, 'narrative_unavailable', 'Server unavailable'],
+    [502, 'narrative_rejected', 'Server unavailable'],
+    [500, 'narrative_failed', 'Server unavailable'],
+  ] as const)('preserves the allowlisted narrative error %s %s without leaking raw details', async (status, code, safeCode) => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({
+        code,
+        currentGameRevision: 11,
+        detail: 'raw upstream secret sk-12345 stacktrace',
+        message: 'internal exception text',
+      }),
+      { status },
+    ));
+    const api = new ApiClient(fetcher);
+
+    let error: unknown;
+    try {
+      await api.request('/api/rooms/room-1/game/narrative/generate', { method: 'POST' });
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toMatchObject({ status, safeCode, serverCode: code, currentGameRevision: 11 });
+    expect((error as ApiRequestError).message).toBe(safeCode);
+    expect(error).not.toHaveProperty('detail');
+    expect(JSON.stringify(error)).not.toContain('sk-12345');
+    expect(JSON.stringify(error)).not.toContain('internal exception text');
+  });
 });

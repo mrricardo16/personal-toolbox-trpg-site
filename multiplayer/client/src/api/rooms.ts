@@ -1,4 +1,9 @@
 import type {
+  DeclareNarrativeActionRequest,
+  GenerateNarrativeRequest,
+  NarrativeViewSnapshot,
+} from '../contracts/narrative';
+import type {
   AiConnectionTestResult,
   CombatEncounterPickerItem,
   CreateRoomRequest,
@@ -186,6 +191,50 @@ export class RoomsApi {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
+    });
+  }
+
+  getNarrative(roomId: string, token: string): Promise<NarrativeViewSnapshot> {
+    return this.client.request(`/api/rooms/${roomId}/game/narrative`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  }
+
+  declareNarrativeAction(
+    roomId: string,
+    token: string,
+    request: DeclareNarrativeActionRequest,
+  ): Promise<NarrativeViewSnapshot> {
+    const payload: DeclareNarrativeActionRequest = {
+      expectedGameRevision: request.expectedGameRevision,
+      characterId: request.characterId,
+      actionText: request.actionText,
+    };
+    return this.client.request(`/api/rooms/${roomId}/game/narrative/declare`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  generateNarrative(
+    roomId: string,
+    token: string,
+    request: GenerateNarrativeRequest,
+  ): Promise<NarrativeViewSnapshot> {
+    const payload: GenerateNarrativeRequest = {
+      expectedGameRevision: request.expectedGameRevision,
+    };
+    return this.client.request(`/api/rooms/${roomId}/game/narrative/generate`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
     });
   }
 }

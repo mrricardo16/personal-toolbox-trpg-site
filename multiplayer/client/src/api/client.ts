@@ -8,7 +8,15 @@ export type StructuredServerCode =
   | 'investigation_capacity_reached'
   | 'investigation_state_conflict'
   | 'investigation_consistency_failure'
-  | 'investigation_publication_failed';
+  | 'investigation_publication_failed'
+  | 'narrative_invalid_intent'
+  | 'narrative_stale_revision'
+  | 'narrative_not_eligible'
+  | 'narrative_already_submitted'
+  | 'narrative_busy'
+  | 'narrative_unavailable'
+  | 'narrative_rejected'
+  | 'narrative_failed';
 
 function isStructuredServerCode(value: unknown): value is StructuredServerCode {
   return value === 'stale_game_revision'
@@ -18,7 +26,15 @@ function isStructuredServerCode(value: unknown): value is StructuredServerCode {
     || value === 'investigation_capacity_reached'
     || value === 'investigation_state_conflict'
     || value === 'investigation_consistency_failure'
-    || value === 'investigation_publication_failed';
+    || value === 'investigation_publication_failed'
+    || value === 'narrative_invalid_intent'
+    || value === 'narrative_stale_revision'
+    || value === 'narrative_not_eligible'
+    || value === 'narrative_already_submitted'
+    || value === 'narrative_busy'
+    || value === 'narrative_unavailable'
+    || value === 'narrative_rejected'
+    || value === 'narrative_failed';
 }
 
 export class ApiRequestError extends Error {

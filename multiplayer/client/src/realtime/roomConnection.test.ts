@@ -87,4 +87,43 @@ describe('RoomConnection', () => {
     expect(onCheckResolved).toHaveBeenCalledWith(checkEvent);
     void connection;
   });
+
+  it('delivers NarrativeChanged as roomId-only invalidation and ignores malformed payloads', () => {
+    const fake = new FakeHubConnection();
+    const onNarrativeChanged = vi.fn();
+    const connection = new RoomConnection({
+      onSnapshot: vi.fn(),
+      onGameSnapshot: vi.fn(),
+      onCheckResolved: vi.fn(),
+      onNarrativeChanged,
+      onRoomClosed: vi.fn(),
+      onStatus: vi.fn(),
+    }, { create: () => fake });
+
+    void connection.start('session-token');
+    fake.emit('NarrativeChanged', { roomId: 'room-1', history: { sequence: 99 }, secret: 'drop-me' });
+    fake.emit('NarrativeChanged', { roomId: '' });
+    fake.emit('NarrativeChanged', { roomId: ' room-1 ' });
+    fake.emit('NarrativeChanged', null);
+    fake.emit('NarrativeChanged', {});
+
+    expect(onNarrativeChanged).toHaveBeenCalledTimes(1);
+    expect(onNarrativeChanged).toHaveBeenCalledWith({ roomId: 'room-1' });
+    void connection;
+  });
+
+  it('safely ignores NarrativeChanged when optional callback is omitted', () => {
+    const fake = new FakeHubConnection();
+    const connection = new RoomConnection({
+      onSnapshot: vi.fn(),
+      onGameSnapshot: vi.fn(),
+      onCheckResolved: vi.fn(),
+      onRoomClosed: vi.fn(),
+      onStatus: vi.fn(),
+    }, { create: () => fake });
+
+    void connection.start('session-token');
+    expect(() => fake.emit('NarrativeChanged', { roomId: 'room-1' })).not.toThrow();
+    void connection;
+  });
 });
