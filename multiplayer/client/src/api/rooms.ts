@@ -27,6 +27,7 @@ import type {
   UpdateRoomAiConfigurationRequest,
 } from '../contracts/rooms';
 import { ApiClient } from './client';
+import type { CheckpointStatus, CheckpointSummary } from '../contracts/checkpoint';
 import type { RoomScenarioCatalogSnapshot, ScenarioAdapterClient, ScenarioAuthorImportPreview, ScenarioPublicSummary } from '../scenario/contracts';
 import type { CharacterSheetDraftV1, CharacterSubmissionResult, Coc5RollTicketSnapshot, LuckRollTicketSnapshot, RoomCharacterSheetsSnapshot } from '../character/contracts';
 
@@ -122,6 +123,19 @@ export class RoomsApi {
 
   getGame(roomId: string, token: string): Promise<GameSnapshot> {
     return this.client.request(`/api/rooms/${roomId}/game`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  }
+
+  getCheckpoint(roomId: string, token: string): Promise<CheckpointStatus> {
+    return this.client.request(`/api/rooms/${roomId}/checkpoint`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  }
+
+  saveCheckpoint(roomId: string, token: string, expectedRevision: number): Promise<CheckpointSummary> {
+    return this.client.request(`/api/rooms/${roomId}/checkpoint?expectedCheckpointRevision=${expectedRevision}`, {
+      method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
   }

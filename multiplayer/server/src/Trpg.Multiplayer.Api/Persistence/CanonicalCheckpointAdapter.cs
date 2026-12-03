@@ -20,7 +20,8 @@ internal sealed class CanonicalCheckpointCaptureInput
         ScenarioProgressCheckpointSection? scenarioProgress = null,
         IEnumerable<OwnerPrivateClueCheckpointRecord>? additionalOwnerClues = null,
         bool hasInFlightAiOperation = false,
-        bool hasPendingNarrativeDeclarations = false)
+        bool hasPendingNarrativeDeclarations = false,
+        bool omitProviderConfiguration = false)
     {
         CampaignId = campaignId;
         CheckpointRevision = checkpointRevision;
@@ -35,6 +36,7 @@ internal sealed class CanonicalCheckpointCaptureInput
         AdditionalOwnerClues = Array.AsReadOnly((additionalOwnerClues ?? []).ToArray());
         HasInFlightAiOperation = hasInFlightAiOperation;
         HasPendingNarrativeDeclarations = hasPendingNarrativeDeclarations;
+        OmitProviderConfiguration = omitProviderConfiguration;
     }
 
     public Guid CampaignId { get; }
@@ -62,6 +64,8 @@ internal sealed class CanonicalCheckpointCaptureInput
     public bool HasInFlightAiOperation { get; }
 
     public bool HasPendingNarrativeDeclarations { get; }
+
+    public bool OmitProviderConfiguration { get; }
 
     public override string ToString() =>
         $"CanonicalCheckpointCaptureInput(CampaignId={CampaignId:D}, CheckpointRevision={CheckpointRevision}, HasInFlightAi={HasInFlightAiOperation}, HasPendingDecl={HasPendingNarrativeDeclarations})";
@@ -164,7 +168,7 @@ internal static class CanonicalCheckpointAdapter
             return CheckpointOperationResult<CheckpointEnvelope>.Failure(CheckpointErrorCode.InvalidEnvelope);
         }
 
-        var roomSection = CaptureRoomMembership(input.Room);
+        var roomSection = CaptureRoomMembership(input.Room, input.OmitProviderConfiguration);
         var gameResult = CaptureCanonicalGame(input.GameState);
         if (!gameResult.IsSuccess)
         {
@@ -172,6 +176,14 @@ internal static class CanonicalCheckpointAdapter
         }
 
         var investigation = input.GameState.Investigation;
+        var scenario = input.GameState.Scenario;
+        if (scenario is not null && (input.ScenarioRef?.ScenarioId != scenario.Package.Ref.ScenarioId
+            || input.ScenarioRef.Version != scenario.Package.Ref.Version
+            || input.ScenarioRef.ContentSha256 != scenario.Package.Ref.ContentSha256))
+        {
+            return CheckpointOperationResult<CheckpointEnvelope>.Failure(CheckpointErrorCode.InvalidEnvelope);
+        }
+
         if (input.ScenarioProgress is not null
             && !string.Equals(input.ScenarioProgress.CurrentSceneId, investigation.SceneId, StringComparison.Ordinal))
         {
@@ -207,7 +219,8 @@ internal static class CanonicalCheckpointAdapter
             characterSheets,
             scenarioProgress,
             privateKnowledge,
-            publicNarration);
+            publicNarration,
+            scenario is null ? null : ScenarioRuntimeCheckpointV1.Capture(scenario));
 
         var validationError = CheckpointValidator.Validate(envelope);
         if (validationError is not null)
@@ -229,6 +242,11 @@ internal static class CanonicalCheckpointAdapter
         }
 
         var validEnvelope = envelope!;
+        if (validEnvelope.ScenarioRuntime is not null)
+        {
+            return CheckpointOperationResult<RestoredCanonicalCampaignState>.Failure(CheckpointErrorCode.UnsupportedRuntimeState);
+        }
+
         if (!string.Equals(validEnvelope.CanonicalGame.CombatStateKind, CheckpointProtocol.CombatStateKindNone, StringComparison.Ordinal))
         {
             return CheckpointOperationResult<RestoredCanonicalCampaignState>.Failure(CheckpointErrorCode.UnsupportedCombatState);
@@ -296,7 +314,7 @@ internal static class CanonicalCheckpointAdapter
                 validEnvelope.PrivateKnowledge.AdditionalOwnerClues));
     }
 
-    private static RoomMembershipCheckpointSection CaptureRoomMembership(RoomSession room)
+    private static RoomMembershipCheckpointSection CaptureRoomMembership(RoomSession room, bool omitProviderConfiguration)
     {
         var players = new RoomMemberCheckpointRecord[room.Players.Count];
         for (var i = 0; i < room.Players.Count; i++)
@@ -311,7 +329,7 @@ internal static class CanonicalCheckpointAdapter
         }
 
         // Only non-secret provider metadata is persisted; credentials and CredentialPresent are never persisted.
-        RoomAiConfigurationCheckpointRecord? aiConfig = room.AiConfiguration is { } ai
+        RoomAiConfigurationCheckpointRecord? aiConfig = !omitProviderConfiguration && room.AiConfiguration is { } ai
             ? new RoomAiConfigurationCheckpointRecord(ai.Provider, ai.Endpoint, ai.Model)
             : null;
 

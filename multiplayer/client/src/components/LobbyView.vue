@@ -12,6 +12,7 @@ import type { RoomConnectionStatus } from '../realtime/roomConnection';
 import { RoomsApi } from '../api/rooms';
 import AiNarrativePanel from './AiNarrativePanel.vue';
 import HostAiConfigPanel from './HostAiConfigPanel.vue';
+import HostCheckpointPanel from './HostCheckpointPanel.vue';
 import RoomCharacterSetup from './RoomCharacterSetup.vue';
 import RoomScenarioSetup from './RoomScenarioSetup.vue';
 import ScenarioSceneView from '../scenario/ScenarioSceneView.vue';
@@ -876,6 +877,13 @@ onBeforeUnmount(() => {
       :token="token"
       :configuration="room.aiConfiguration"
       @snapshot="emit('snapshot', $event)"
+    />
+    <HostCheckpointPanel
+      v-if="room.hostPlayerId === currentPlayerId && gameSnapshot?.roomId === room.roomId
+        && typeof api.getCheckpoint === 'function' && typeof api.saveCheckpoint === 'function'"
+      :api="api"
+      :room-id="room.roomId"
+      :token="token"
     />
 
     <section class="card game-card">

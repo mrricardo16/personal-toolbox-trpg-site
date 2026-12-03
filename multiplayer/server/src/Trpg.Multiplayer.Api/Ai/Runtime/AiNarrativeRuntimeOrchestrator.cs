@@ -1040,6 +1040,16 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
         }
     }
 
+    internal (AiNarrativeHistory? History, bool HasInFlight, bool HasDeclarations) CaptureForCheckpointUnderGate(Guid roomId)
+    {
+        var runtime = TryGetRoomRuntime(roomId);
+        var snapshot = _batchScheduler.TryGetRoomSnapshot(ToCanonicalKey(roomId));
+        return (runtime?.History,
+            runtime?.PhysicalInFlight is not null || runtime?.LogicalInFlight is not null
+                || snapshot?.InFlightRequest is not null,
+            snapshot?.CollectingBatch?.Declarations.Count > 0);
+    }
+
     private AiNarrativeViewerProjection BuildViewerProjectionUnderGate(
         Guid roomId,
         RoomSession room,

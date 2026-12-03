@@ -15,6 +15,8 @@ public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatR
     // Operational fail-closed marker only; never stores knowledge or a fabricated result.
     // One marker per failed room, removed with its game under the same lock.
     private readonly ConcurrentDictionary<Guid, byte> investigationFaultedRooms = new();
+
+    internal bool HasInvestigationConsistencyFailure(Guid roomId) => investigationFaultedRooms.ContainsKey(roomId);
     private readonly IRoomStore roomStore;
     private readonly IGameStateStore stateStore;
     private readonly IDiceRoller diceRoller;

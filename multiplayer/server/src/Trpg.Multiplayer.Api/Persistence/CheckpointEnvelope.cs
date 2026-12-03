@@ -46,7 +46,8 @@ internal sealed class CheckpointEnvelope
         CharacterSheetsCheckpointSection characterSheets,
         ScenarioProgressCheckpointSection scenarioProgress,
         PrivateKnowledgeCheckpointSection privateKnowledge,
-        PublicNarrationCheckpointSection publicNarration)
+        PublicNarrationCheckpointSection publicNarration,
+        ScenarioRuntimeCheckpointV1? scenarioRuntime = null)
     {
         SchemaVersion = schemaVersion;
         CampaignId = campaignId;
@@ -63,6 +64,7 @@ internal sealed class CheckpointEnvelope
         ScenarioProgress = scenarioProgress;
         PrivateKnowledge = privateKnowledge;
         PublicNarration = publicNarration;
+        ScenarioRuntime = scenarioRuntime;
     }
 
     public int SchemaVersion { get; }
@@ -94,6 +96,8 @@ internal sealed class CheckpointEnvelope
     public PrivateKnowledgeCheckpointSection PrivateKnowledge { get; }
 
     public PublicNarrationCheckpointSection PublicNarration { get; }
+
+    public ScenarioRuntimeCheckpointV1? ScenarioRuntime { get; }
 
     public override string ToString() =>
         $"CheckpointEnvelope(SchemaVersion={SchemaVersion}, CampaignId={CampaignId:D}, RoomId={RoomId:D}, CheckpointRevision={CheckpointRevision}, GameRevision={GameRevision}, RoomRevision={RoomRevision}, HasScenarioRef={ScenarioRef is not null})";

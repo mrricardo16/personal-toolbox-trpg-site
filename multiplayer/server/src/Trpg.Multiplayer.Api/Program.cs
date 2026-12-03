@@ -8,6 +8,7 @@ using Trpg.Multiplayer.Api.Ai.Runtime;
 using Trpg.Multiplayer.Api.Ai.Gateway;
 using Trpg.Multiplayer.Api.Characters;
 using Trpg.Multiplayer.Api.Scenario;
+using Trpg.Multiplayer.Api.Persistence;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSignalR();
@@ -60,8 +61,23 @@ builder.Services.AddSingleton<ICoc7RollTicketService>(services => services.GetRe
 builder.Services.AddSingleton<ICoc7CharacterCreationService, Coc7CharacterCreationService>();
 builder.Services.AddSingleton<RoomCharacterSheetStore>();
 builder.Services.AddSingleton<RoomScenarioCatalog>();
+builder.Services.AddSingleton<CampaignCheckpointRuntime>();
+if (builder.Configuration["CampaignPersistence:DatabasePath"] is { } checkpointPath)
+{
+    builder.Services.AddSingleton(new CampaignPersistenceOptions(checkpointPath));
+    builder.Services.AddSingleton<ICampaignCheckpointRepository, SqliteCampaignCheckpointRepository>();
+}
 
 var app = builder.Build();
+
+if (app.Services.GetService<ICampaignCheckpointRepository>() is { } checkpoints)
+{
+    var initialized = await checkpoints.InitializeAsync();
+    if (!initialized.IsSuccess)
+    {
+        throw new InvalidOperationException(initialized.ErrorCode);
+    }
+}
 
 app.MapGet("/health", () => Results.Json(new { status = "ok" }));
 app.MapRoomEndpoints();
@@ -69,6 +85,7 @@ app.MapGameEndpoints();
 app.MapNarrativeEndpoints();
 app.MapCharacterRoomEndpoints();
 app.MapScenarioRoomEndpoints();
+app.MapCampaignCheckpointEndpoints();
 app.MapHub<RoomHub>("/hubs/room");
 
 app.Run();

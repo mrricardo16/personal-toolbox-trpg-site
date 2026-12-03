@@ -70,6 +70,16 @@ internal sealed class CombatStartOperationStore
     private readonly Dictionary<(Guid RoomId, Guid RequestId), CombatStartOperation> operations = new();
     private readonly object sync = new();
 
+    internal bool HasUnresolvedOperation(Guid roomId)
+    {
+        lock (sync)
+        {
+            return operations.Values.Any(operation => operation.Key.RoomId == roomId
+                && (operation.IsActive || operation.Phase is CombatStartOperationPhase.Continuing
+                    or CombatStartOperationPhase.ConsistencyFailureTerminal));
+        }
+    }
+
     public CombatStartOperationLease GetOrCreate(
         CombatStartOperationKey key,
         CombatStartFingerprint fingerprint,

@@ -4,6 +4,7 @@ using Trpg.Multiplayer.Api.Ai.Runtime;
 using System.Net;
 using Trpg.Multiplayer.Api.Ai;
 using Trpg.Multiplayer.Api.Gameplay;
+using Trpg.Multiplayer.Api.Persistence;
 using Trpg.Multiplayer.Api.Realtime;
 using Trpg.Multiplayer.Api.Rooms;
 
@@ -176,6 +177,7 @@ public static class RoomApi
                         .HandleRoomClosedUnderGate(roomId);
                     request.HttpContext.RequestServices.GetRequiredService<RoomCharacterSheetStore>().RemoveRoom(roomId);
                     request.HttpContext.RequestServices.GetRequiredService<RoomScenarioCatalog>().RemoveRoom(roomId);
+                    request.HttpContext.RequestServices.GetRequiredService<CampaignCheckpointRuntime>().RemoveRoom(roomId);
                     request.HttpContext.RequestServices.GetRequiredService<ICoc7RollTicketService>().ClearRoom(roomId);
                     await games.RemoveAsync(roomId);
                     await notifier.PublishRoomClosedAsync(roomId);

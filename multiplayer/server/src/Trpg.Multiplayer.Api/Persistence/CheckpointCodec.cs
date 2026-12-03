@@ -203,6 +203,12 @@ internal static class CheckpointCodec
         writer.WritePropertyName("publicNarration");
         WritePublicNarration(writer, envelope.PublicNarration);
 
+        if (envelope.ScenarioRuntime is { } runtime)
+        {
+            writer.WritePropertyName("scenarioRuntime");
+            runtime.Write(writer);
+        }
+
         writer.WriteEndObject();
     }
 
@@ -753,6 +759,7 @@ internal static class CheckpointCodec
         DateTimeOffset? createdAtUtc = null;
         DateTimeOffset? updatedAtUtc = null;
         var hasScenarioRef = false;
+        ScenarioRuntimeCheckpointV1? scenarioRuntime = null;
         CheckpointScenarioRef? scenarioRef = null;
         RoomMembershipCheckpointSection? roomMembership = null;
         CanonicalGameCheckpointSection? canonicalGame = null;
@@ -809,6 +816,9 @@ internal static class CheckpointCodec
                     break;
                 case "roomMembership":
                     roomMembership = ReadRoomMembership(ref reader);
+                    break;
+                case "scenarioRuntime":
+                    scenarioRuntime = ScenarioRuntimeCheckpointV1.Read(ref reader);
                     break;
                 case "canonicalGame":
                     canonicalGame = ReadCanonicalGame(ref reader);
@@ -869,7 +879,8 @@ internal static class CheckpointCodec
             characterSheets,
             scenarioProgress,
             privateKnowledge,
-            publicNarration);
+            publicNarration,
+            scenarioRuntime);
     }
 
     private static CheckpointScenarioRef ReadScenarioRef(ref Utf8JsonReader reader)

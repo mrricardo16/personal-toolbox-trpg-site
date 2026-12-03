@@ -100,7 +100,9 @@ internal static class CheckpointValidator
             return knowledgeError;
         }
 
-        return ValidatePublicNarration(envelope.PublicNarration, envelope.GameRevision);
+        return envelope.ScenarioRuntime is { } runtime && !runtime.IsValid(envelope, characterOwners)
+            ? CheckpointErrorCode.InvalidEnvelope
+            : ValidatePublicNarration(envelope.PublicNarration, envelope.GameRevision);
     }
 
     public static bool IsValidScenarioRef(CheckpointScenarioRef scenarioRef) =>

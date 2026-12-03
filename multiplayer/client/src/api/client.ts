@@ -1,5 +1,6 @@
 import { isScenarioErrorCode, type ScenarioErrorCode } from '../scenario/contracts';
 import { displayLabel } from '../i18n/zhCN';
+import { isCheckpointErrorCode, type CheckpointErrorCode } from '../contracts/checkpoint';
 export type FetchLike = typeof fetch;
 
 export type StructuredServerCode =
@@ -19,7 +20,8 @@ export type StructuredServerCode =
   | 'narrative_unavailable'
   | 'narrative_rejected'
   | 'narrative_failed'
-  | ScenarioErrorCode;
+  | ScenarioErrorCode
+  | CheckpointErrorCode;
 
 function isStructuredServerCode(value: unknown): value is StructuredServerCode {
   return value === 'stale_game_revision'
@@ -38,7 +40,8 @@ function isStructuredServerCode(value: unknown): value is StructuredServerCode {
     || value === 'narrative_unavailable'
     || value === 'narrative_rejected'
     || value === 'narrative_failed'
-    || isScenarioErrorCode(value);
+    || isScenarioErrorCode(value)
+    || isCheckpointErrorCode(value);
 }
 
 export class ApiRequestError extends Error {
