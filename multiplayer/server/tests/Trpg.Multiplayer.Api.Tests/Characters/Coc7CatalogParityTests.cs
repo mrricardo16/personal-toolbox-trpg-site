@@ -73,7 +73,7 @@ public sealed class Coc7CatalogParityTests
             Assert.Equal(credit[1].GetInt32(), actual.CreditMax);
             Assert.Equal(expected.GetProperty("freeSkills").GetInt32(), actual.FreeSkills);
 
-            var expectedFixed = expected.GetProperty("fixedSkills").EnumerateArray().Select(e => e.GetString()).ToArray();
+            var expectedFixed = expected.GetProperty("fixedSkills").EnumerateArray().Select(e => e.GetString() ?? throw new InvalidDataException("Missing fixed skill ID")).ToArray();
             Assert.Equal(expectedFixed, actual.FixedSkills);
 
             var expectedFormulas = expected.GetProperty("formulas").EnumerateArray().ToArray();
@@ -102,7 +102,7 @@ public sealed class Coc7CatalogParityTests
                 var ag = actual.ChoiceGroups[gi];
                 Assert.Equal(eg.GetProperty("label").GetString(), ag.Label);
                 Assert.Equal(eg.GetProperty("choose").GetInt32(), ag.Choose);
-                var expectedGroupSkills = eg.GetProperty("skills").EnumerateArray().Select(e => e.GetString()).ToArray();
+                var expectedGroupSkills = eg.GetProperty("skills").EnumerateArray().Select(e => e.GetString() ?? throw new InvalidDataException("Missing choice skill ID")).ToArray();
                 Assert.Equal(expectedGroupSkills, ag.Skills);
             }
         }

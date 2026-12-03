@@ -1,3 +1,4 @@
+using Trpg.Multiplayer.Api.Characters;
 using Trpg.Multiplayer.Api.Ai.Runtime;
 using System.Net;
 using System.Text.Json;
@@ -885,6 +886,11 @@ public static class GameApi
 
         return await mutationGate.RunAsync(roomId, async () =>
         {
+            if (httpRequest.HttpContext.RequestServices.GetRequiredService<RoomCharacterSheetStore>().HasAny(roomId))
+            {
+                return Results.Conflict();
+            }
+
             var result = await games.InitializeAsync(new InitializeGameCommand(
                 roomId,
                 session.PlayerId,

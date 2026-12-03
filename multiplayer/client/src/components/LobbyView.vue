@@ -12,6 +12,7 @@ import type { RoomConnectionStatus } from '../realtime/roomConnection';
 import { RoomsApi } from '../api/rooms';
 import AiNarrativePanel from './AiNarrativePanel.vue';
 import HostAiConfigPanel from './HostAiConfigPanel.vue';
+import RoomCharacterSetup from './RoomCharacterSetup.vue';
 import { ApiRequestError, safeApiMessage } from '../api/client';
 import {
   isValidNarrativeView,
@@ -984,9 +985,19 @@ onBeforeUnmount(() => {
         </section>
       </template>
       <template v-else>
-        <p class="muted-copy">玩家加入后，房主可以初始化本局角色。</p>
-        <button v-if="room.hostPlayerId === currentPlayerId" class="primary-button" :disabled="busy || gameBusy" type="button" @click="initializeGame({ room, api, token })">初始化游戏 <span>→</span></button>
-        <p v-else class="muted-copy">等待房主初始化游戏。</p>
+        <RoomCharacterSetup
+          v-if="typeof api.getCharacterSheets === 'function'"
+          :key="room.roomId + ':' + currentPlayerId"
+          :room="room" :token="token" :current-player-id="currentPlayerId"
+          :api="api" :busy="busy || gameBusy"
+          @initialized="emit('gameSnapshot', $event)"
+          @demo="initializeGame({ room, api, token })"
+        />
+        <template v-else>
+          <p class="muted-copy">玩家加入后，房主可以初始化本局角色。</p>
+          <button v-if="room.hostPlayerId === currentPlayerId" class="primary-button" :disabled="busy || gameBusy" type="button" @click="initializeGame({ room, api, token })">初始化游戏 <span>→</span></button>
+          <p v-else class="muted-copy">等待房主初始化游戏。</p>
+        </template>
       </template>
       <p v-if="gameError" class="error-banner" role="alert">{{ gameError }}</p>
     </section>

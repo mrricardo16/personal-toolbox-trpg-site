@@ -27,6 +27,7 @@ import type {
   UpdateRoomAiConfigurationRequest,
 } from '../contracts/rooms';
 import { ApiClient } from './client';
+import type { CharacterSheetDraftV1, CharacterSubmissionResult, Coc5RollTicketSnapshot, LuckRollTicketSnapshot, RoomCharacterSheetsSnapshot } from '../character/contracts';
 
 export class RoomsApi {
   constructor(private readonly client = new ApiClient()) {}
@@ -192,6 +193,30 @@ export class RoomsApi {
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
     });
+  }
+
+  getCharacterSheets(roomId: string, token: string): Promise<RoomCharacterSheetsSnapshot> {
+    return this.client.request(`/api/rooms/${roomId}/game/characters`, { headers: { Authorization: `Bearer ${token}` } });
+  }
+
+  rollCharacterCoc5(roomId: string, token: string): Promise<Coc5RollTicketSnapshot> {
+    return this.client.request(`/api/rooms/${roomId}/game/characters/roll-coc5`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  }
+
+  rollCharacterLuck(roomId: string, token: string): Promise<LuckRollTicketSnapshot> {
+    return this.client.request(`/api/rooms/${roomId}/game/characters/roll-luck`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  }
+
+  submitCharacterSheet(roomId: string, token: string, draft: CharacterSheetDraftV1): Promise<CharacterSubmissionResult> {
+    return this.client.request(`/api/rooms/${roomId}/game/characters/submit`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(draft),
+    }, [400]);
+  }
+
+  initializeFromSheets(roomId: string, token: string): Promise<GameSnapshot> {
+    return this.client.request(`/api/rooms/${roomId}/game/initialize-from-sheets`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
   }
 
   getNarrative(roomId: string, token: string): Promise<NarrativeViewSnapshot> {

@@ -209,3 +209,9 @@ export interface CharacterCreationServiceAdapter {
   rollLuck(): Promise<LuckRollTicketSnapshot>;
   submitDraft(draft: CharacterSheetDraftV1): Promise<CharacterSubmissionResult>;
 }
+
+export interface RoomCharacterSheetsSnapshot {
+  readonly roomId: string;
+  readonly preparedPlayerIds: readonly string[];
+  readonly ownSheet: ValidatedCharacterSheetV1 | null;
+}

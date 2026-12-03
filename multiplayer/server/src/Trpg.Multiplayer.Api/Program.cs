@@ -6,6 +6,7 @@ using Trpg.Multiplayer.Api.Ai;
 using Trpg.Multiplayer.Api.Ai.Transport;
 using Trpg.Multiplayer.Api.Ai.Runtime;
 using Trpg.Multiplayer.Api.Ai.Gateway;
+using Trpg.Multiplayer.Api.Characters;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSignalR();
@@ -53,12 +54,18 @@ builder.Services.AddSingleton<AiNarrativeRuntimeOrchestrator>(services => new Ai
 builder.Services.AddSingleton<IAiNarrativeRuntimeOrchestrator>(services =>
     services.GetRequiredService<AiNarrativeRuntimeOrchestrator>());
 
+builder.Services.AddSingleton<Coc7RollTicketService>();
+builder.Services.AddSingleton<ICoc7RollTicketService>(services => services.GetRequiredService<Coc7RollTicketService>());
+builder.Services.AddSingleton<ICoc7CharacterCreationService, Coc7CharacterCreationService>();
+builder.Services.AddSingleton<RoomCharacterSheetStore>();
+
 var app = builder.Build();
 
 app.MapGet("/health", () => Results.Json(new { status = "ok" }));
 app.MapRoomEndpoints();
 app.MapGameEndpoints();
 app.MapNarrativeEndpoints();
+app.MapCharacterRoomEndpoints();
 app.MapHub<RoomHub>("/hubs/room");
 
 app.Run();
