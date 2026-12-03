@@ -1,3 +1,5 @@
+import type { ScenarioViewerProjection } from '../scenario/contracts';
+
 export interface PlayerSnapshot {
   playerId: string;
   nickname: string;
@@ -165,6 +167,7 @@ export interface GameSnapshot {
   lastCheck?: GameCheckRecord | null;
   combat?: CombatSnapshot | null;
   investigation?: InvestigationSnapshot | null;
+  scenario?: ScenarioViewerProjection | null;
 }
 
 export interface CombatParticipantStatsSnapshot {

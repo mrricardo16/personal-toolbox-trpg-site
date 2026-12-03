@@ -1,4 +1,5 @@
 using Trpg.Multiplayer.Api.Characters;
+using Trpg.Multiplayer.Api.Scenario;
 using Trpg.Multiplayer.Api.Ai.Runtime;
 using System.Net;
 using System.Text.Json;
@@ -902,7 +903,10 @@ public static class GameApi
                         character.Health is null
                             ? null
                             : new CharacterHealthSetup(character.Health.CurrentHp, character.Health.MaxHp, character.Health.Con)))
-                    .ToArray()));
+                    .ToArray())
+            {
+                PinnedScenario = httpRequest.HttpContext.RequestServices.GetRequiredService<RoomScenarioCatalog>().GetPinned(roomId)
+            });
             if (!result.IsSuccess)
             {
                 return ToError(result.Error!.Code);

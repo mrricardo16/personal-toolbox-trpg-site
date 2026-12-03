@@ -54,6 +54,11 @@ public sealed partial class GameCoordinator : IInternalInvestigationCoordinator
             return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.CharacterNotOwned);
         }
 
+        if (state.Scenario is { } scenario)
+        {
+            return SearchScenario(command, room!, state, scenario, character);
+        }
+
         if (!InvestigationDefinition.TryGetAction(command.ActionId, out _))
         {
             return InvestigationSearchResult.Failure(InvestigationSearchErrorCode.InvalidIntent);
@@ -210,6 +215,11 @@ public sealed partial class GameCoordinator : IInternalInvestigationCoordinator
             return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.CharacterNotOwned);
         }
 
+        if (state.Scenario is { } scenario)
+        {
+            return TravelScenario(command, room!, state, scenario, character);
+        }
+
         if (!InvestigationDefinition.TryGetExit(command.ExitId, out _))
         {
             return InvestigationTravelResult.Failure(InvestigationTravelErrorCode.InvalidIntent);
@@ -249,6 +259,15 @@ public sealed partial class GameCoordinator : IInternalInvestigationCoordinator
             state.Combat,
             nextInvestigation);
 
+        return CommitInvestigationTravel(command, room!, state, replacement);
+    }
+
+    private InvestigationTravelResult CommitInvestigationTravel(
+        InvestigationTravelCommand command,
+        Rooms.RoomSession room,
+        MultiplayerGameState state,
+        MultiplayerGameState replacement)
+    {
         bool replaced;
         try
         {

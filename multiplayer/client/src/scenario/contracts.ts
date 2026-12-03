@@ -37,6 +37,11 @@ export interface ScenarioPublicSummary {
   endingCount: number;
 }
 
+export interface RoomScenarioCatalogSnapshot {
+  catalog: ScenarioPublicSummary[];
+  pinned: ScenarioPublicSummary | null;
+}
+
 export interface ScenarioAuthorActionSummary {
   actionId: string;
   label: string;
@@ -187,6 +192,8 @@ export type ScenarioErrorCode =
   | 'exit_not_available'
   | 'already_attempted'
   | 'scenario_already_ended'
+  | 'invalid_scenario_ref'
+  | 'scenario_selection_closed'
   | 'request_failed';
 
 const SAFE_ERROR_MESSAGES: Readonly<Record<ScenarioErrorCode, string>> = {
@@ -209,6 +216,8 @@ const SAFE_ERROR_MESSAGES: Readonly<Record<ScenarioErrorCode, string>> = {
   exit_not_available: '当前出口不可用或前提事件尚未达成。',
   already_attempted: '你已在当前场景尝试过该调查行动。',
   scenario_already_ended: '当前剧本已抵达结局，无法继续行动。',
+  invalid_scenario_ref: '剧本版本标识无效。',
+  scenario_selection_closed: '游戏已初始化，无法更改剧本。',
   request_failed: '剧本服务请求失败，请稍后重试。',
 };
 
@@ -307,10 +316,18 @@ export function validateImportDraft(rawJson: string): { valid: boolean; errorMes
   return { valid: true, errorMessage: null };
 }
 
+export function isScenarioErrorCode(value: unknown): value is ScenarioErrorCode {
+  return typeof value === 'string' && Object.hasOwn(SAFE_ERROR_MESSAGES, value);
+}
+
 export function formatScenarioErrorMessage(error: unknown): string {
   if (error instanceof ScenarioClientError) {
     const base = SAFE_ERROR_MESSAGES[error.code] ?? SAFE_ERROR_MESSAGES.request_failed;
     return error.detailPath ? `${base}（字段：${error.detailPath}）` : base;
+  }
+
+  if (typeof error === 'object' && error !== null && 'serverCode' in error && isScenarioErrorCode(error.serverCode)) {
+    return SAFE_ERROR_MESSAGES[error.serverCode];
   }
 
   if (typeof error === 'object' && error !== null && 'code' in error) {

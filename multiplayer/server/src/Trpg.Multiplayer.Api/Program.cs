@@ -7,6 +7,7 @@ using Trpg.Multiplayer.Api.Ai.Transport;
 using Trpg.Multiplayer.Api.Ai.Runtime;
 using Trpg.Multiplayer.Api.Ai.Gateway;
 using Trpg.Multiplayer.Api.Characters;
+using Trpg.Multiplayer.Api.Scenario;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSignalR();
@@ -58,6 +59,7 @@ builder.Services.AddSingleton<Coc7RollTicketService>();
 builder.Services.AddSingleton<ICoc7RollTicketService>(services => services.GetRequiredService<Coc7RollTicketService>());
 builder.Services.AddSingleton<ICoc7CharacterCreationService, Coc7CharacterCreationService>();
 builder.Services.AddSingleton<RoomCharacterSheetStore>();
+builder.Services.AddSingleton<RoomScenarioCatalog>();
 
 var app = builder.Build();
 
@@ -66,6 +68,7 @@ app.MapRoomEndpoints();
 app.MapGameEndpoints();
 app.MapNarrativeEndpoints();
 app.MapCharacterRoomEndpoints();
+app.MapScenarioRoomEndpoints();
 app.MapHub<RoomHub>("/hubs/room");
 
 app.Run();

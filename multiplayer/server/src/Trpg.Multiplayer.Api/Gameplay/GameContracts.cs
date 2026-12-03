@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Trpg.Multiplayer.Api.Scenario;
 
 [assembly: InternalsVisibleTo("Trpg.Multiplayer.Api.Tests")]
 
@@ -7,7 +8,10 @@ namespace Trpg.Multiplayer.Api.Gameplay;
 public sealed record InitializeGameCommand(
     Guid RoomId,
     Guid HostPlayerId,
-    IReadOnlyList<InitializeCharacterCommand> Characters);
+    IReadOnlyList<InitializeCharacterCommand> Characters)
+{
+    internal ScenarioPackage? PinnedScenario { get; init; }
+}
 
 public sealed record InitializeCharacterCommand(
     Guid PlayerId,

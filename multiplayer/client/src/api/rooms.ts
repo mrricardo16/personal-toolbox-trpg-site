@@ -27,6 +27,7 @@ import type {
   UpdateRoomAiConfigurationRequest,
 } from '../contracts/rooms';
 import { ApiClient } from './client';
+import type { RoomScenarioCatalogSnapshot, ScenarioAdapterClient, ScenarioAuthorImportPreview, ScenarioPublicSummary } from '../scenario/contracts';
 import type { CharacterSheetDraftV1, CharacterSubmissionResult, Coc5RollTicketSnapshot, LuckRollTicketSnapshot, RoomCharacterSheetsSnapshot } from '../character/contracts';
 
 export class RoomsApi {
@@ -95,6 +96,28 @@ export class RoomsApi {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     }, [409]);
+  }
+
+  getScenarioCatalog(roomId: string, token: string): Promise<RoomScenarioCatalogSnapshot> {
+    return this.client.request(`/api/rooms/${roomId}/scenarios`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  }
+
+  scenarioAdapter(roomId: string, token: string): ScenarioAdapterClient {
+    const post = <T>(command: 'preview' | 'import' | 'pin', body: string): Promise<T> =>
+      this.client.request(`/api/rooms/${roomId}/scenarios/${command}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body,
+      });
+
+    return {
+      previewImport: (rawJson) => post<ScenarioAuthorImportPreview>('preview', rawJson),
+      importScenario: (rawJson) => post<ScenarioAuthorImportPreview>('import', rawJson),
+      selectScenario: ({ scenarioId, version, contentSha256 }) =>
+        post<ScenarioPublicSummary>('pin', JSON.stringify({ scenarioId, version, contentSha256 })),
+    };
   }
 
   getGame(roomId: string, token: string): Promise<GameSnapshot> {

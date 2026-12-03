@@ -4,9 +4,15 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import ScenarioSelectorPanel from './ScenarioSelectorPanel.vue';
 import ScenarioSceneView from './ScenarioSceneView.vue';
+import { ApiClient } from '../api/client';
+import { RoomsApi } from '../api/rooms';
+import RoomScenarioSetup from '../components/RoomScenarioSetup.vue';
+import LobbyView from '../components/LobbyView.vue';
+import type { GameSnapshot } from '../contracts/rooms';
 import {
   MAX_SCENARIO_IMPORT_BYTES,
   ScenarioClientError,
+  formatScenarioErrorMessage,
   isValidScenarioRef,
   validateImportDraft,
   type ScenarioAdapterClient,
@@ -367,5 +373,106 @@ describe('scenario contracts and standalone Vue views', () => {
     for (const secret of forbiddenSecrets) {
       expect(allClientSource).not.toContain(secret);
     }
+  });
+});
+
+describe('room scenario API adapter', () => {
+  it('sends displayed scenario actions and exits with the viewer character and current game revision', async () => {
+    const snapshot: GameSnapshot = {
+      roomId: 'room-42',
+      revision: 9,
+      status: 'Active',
+      createdAt: '2026-12-02T00:00:00Z',
+      characters: [
+        { characterId: 'other-character', ownerPlayerId: 'host', name: 'Host', checkValues: {}, health: null },
+        { characterId: 'own-character', ownerPlayerId: 'member', name: 'Member', checkValues: { spotHidden: 60 }, health: null },
+      ],
+      scenario: sampleProjection,
+    };
+    const api = {
+      getNarrative: vi.fn().mockResolvedValue(null),
+      searchInvestigation: vi.fn().mockResolvedValue({ ...snapshot, revision: 10 }),
+      travelInvestigation: vi.fn().mockResolvedValue({ ...snapshot, revision: 11 }),
+    } as unknown as RoomsApi;
+    const wrapper = mount(LobbyView, {
+      props: {
+        room: {
+          roomId: snapshot.roomId, inviteCode: 'ROOM42', hostPlayerId: 'host', maxPlayers: 3, status: 'Open',
+          revision: 1, players: [], aiConfiguration: null,
+        },
+        gameSnapshot: snapshot, currentPlayerId: 'member', busy: false, errorMessage: '',
+        connectionStatus: 'connected', api, token: 'member-token',
+      },
+    });
+    const action = sampleProjection.availableActions[0]!;
+    const exit = sampleProjection.availableExits[0]!;
+    await wrapper.get('[data-testid="scenario-action-' + action.actionId + '"]').trigger('click');
+    await flushPromises();
+    expect(api.searchInvestigation).toHaveBeenCalledExactlyOnceWith('room-42', 'member-token', {
+      expectedGameRevision: 9, characterId: 'own-character', actionId: action.actionId,
+    });
+    await wrapper.setProps({ gameSnapshot: { ...snapshot, revision: 10 } });
+    await wrapper.get('[data-testid="scenario-exit-' + exit.exitId + '"]').trigger('click');
+    await flushPromises();
+    expect(api.travelInvestigation).toHaveBeenCalledExactlyOnceWith('room-42', 'member-token', {
+      expectedGameRevision: 10, characterId: 'own-character', exitId: exit.exitId,
+    });
+    expect(wrapper.find('[data-testid="investigation-panel"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+  it('loads the room catalog, pins through the lobby selector, and refreshes the member view', async () => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ catalog: [sampleSummary], pinned: null }))
+      .mockResolvedValueOnce(Response.json(sampleSummary))
+      .mockResolvedValueOnce(Response.json({ catalog: [sampleSummary], pinned: sampleSummary }));
+    const api = new RoomsApi(new ApiClient(fetcher));
+    const wrapper = mount(RoomScenarioSetup, {
+      props: { api, roomId: 'room-42', token: 'room-session', isHost: true, busy: false },
+    });
+    await flushPromises();
+    const select = '[data-testid="scenario-select-btn-demo-story-v1"]';
+    await wrapper.get(select).trigger('click');
+    await flushPromises();
+    expect(wrapper.get(select).attributes()).toHaveProperty('disabled');
+    expect(wrapper.get(select).text()).toBe('当前已选定');
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+      '/api/rooms/room-42/scenarios',
+      '/api/rooms/room-42/scenarios/pin',
+      '/api/rooms/room-42/scenarios',
+    ]);
+    await wrapper.setProps({ isHost: false });
+    expect(wrapper.find(select).exists()).toBe(false);
+    expect(wrapper.find('[data-testid="scenario-host-import"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+  it('posts unchanged raw JSON and selects only the exact reference with room bearer auth', async () => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(samplePreview))
+      .mockResolvedValueOnce(Response.json(samplePreview))
+      .mockResolvedValueOnce(Response.json(sampleSummary));
+    const api = new RoomsApi(new ApiClient(fetcher));
+    const adapter = api.scenarioAdapter('room-42', 'room-session');
+    const raw = '{ "schemaVersion": 1, "schemaVersion": 1 }';
+
+    await adapter.previewImport(raw);
+    await adapter.importScenario(raw);
+    await adapter.selectScenario({ ...sampleSummary.ref, extra: 'ignore' } as typeof sampleSummary.ref);
+    for (const [index, command] of ['preview', 'import', 'pin'].entries()) {
+      expect(fetcher.mock.calls[index]?.[0]).toBe('/api/rooms/room-42/scenarios/' + command);
+      const sent = fetcher.mock.calls[index]?.[1];
+      expect(sent?.headers).toMatchObject({ Authorization: 'Bearer room-session', 'Content-Type': 'application/json' });
+      expect(sent?.body).toBe(index === 2 ? JSON.stringify(sampleSummary.ref) : raw);
+    }
+  });
+
+  it('renders fixed text for known scenario errors without exposing server messages', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(
+      { code: 'duplicate_property', message: 'server-authored secret' }, { status: 400 },
+    ));
+    const api = new RoomsApi(new ApiClient(fetcher));
+    const result = await api.scenarioAdapter('room-42', 'room-session').previewImport('{}').catch((error: unknown) => error);
+    expect(result).toMatchObject({ serverCode: 'duplicate_property' });
+    expect(formatScenarioErrorMessage(result)).toContain('重复键名');
+    expect(formatScenarioErrorMessage(result)).not.toContain('server-authored secret');
   });
 });

@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using Trpg.Multiplayer.Api.Scenario;
 
 namespace Trpg.Multiplayer.Api.Gameplay;
 
@@ -75,6 +76,8 @@ public sealed class CharacterState
         FixedArmor: 0);
 }
 
+public sealed record ScenarioGameState(ScenarioPackage Package, ScenarioProgressionState Progression);
+
 public sealed class MultiplayerGameState
 {
     public MultiplayerGameState(
@@ -85,7 +88,8 @@ public sealed class MultiplayerGameState
         IEnumerable<CharacterState> characters,
         GameCheckRecord? lastCheck = null,
         CombatSession? combat = null,
-        InvestigationState? investigation = null)
+        InvestigationState? investigation = null,
+        ScenarioGameState? scenario = null)
     {
         RoomId = roomId;
         Revision = revision;
@@ -95,6 +99,12 @@ public sealed class MultiplayerGameState
         LastCheck = lastCheck;
         Combat = combat;
         Investigation = investigation ?? InvestigationState.Empty;
+        if (scenario is not null && scenario.Package.Ref != scenario.Progression.ScenarioRef)
+        {
+            throw new ArgumentException("Scenario package does not match its progression.", nameof(scenario));
+        }
+
+        Scenario = scenario;
     }
 
     public Guid RoomId { get; }
@@ -112,4 +122,6 @@ public sealed class MultiplayerGameState
     public CombatSession? Combat { get; }
 
     public InvestigationState Investigation { get; }
+
+    public ScenarioGameState? Scenario { get; }
 }

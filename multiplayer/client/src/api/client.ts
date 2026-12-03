@@ -1,3 +1,4 @@
+import { isScenarioErrorCode, type ScenarioErrorCode } from '../scenario/contracts';
 import { displayLabel } from '../i18n/zhCN';
 export type FetchLike = typeof fetch;
 
@@ -17,7 +18,8 @@ export type StructuredServerCode =
   | 'narrative_busy'
   | 'narrative_unavailable'
   | 'narrative_rejected'
-  | 'narrative_failed';
+  | 'narrative_failed'
+  | ScenarioErrorCode;
 
 function isStructuredServerCode(value: unknown): value is StructuredServerCode {
   return value === 'stale_game_revision'
@@ -35,7 +37,8 @@ function isStructuredServerCode(value: unknown): value is StructuredServerCode {
     || value === 'narrative_busy'
     || value === 'narrative_unavailable'
     || value === 'narrative_rejected'
-    || value === 'narrative_failed';
+    || value === 'narrative_failed'
+    || isScenarioErrorCode(value);
 }
 
 export class ApiRequestError extends Error {

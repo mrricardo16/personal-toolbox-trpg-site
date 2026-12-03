@@ -4,6 +4,7 @@ using Trpg.Multiplayer.Api.Ai.Runtime;
 using Trpg.Multiplayer.Api.Gameplay;
 using Trpg.Multiplayer.Api.Realtime;
 using Trpg.Multiplayer.Api.Rooms;
+using Trpg.Multiplayer.Api.Scenario;
 
 namespace Trpg.Multiplayer.Api.Characters;
 
@@ -211,7 +212,7 @@ internal static class CharacterRoomApi
 
     private static Task<IResult> InitializeAsync(Guid roomId, HttpRequest request,
         IPlayerSessionStore sessions, IRoomStore rooms, IGameCoordinator games, IGameStateStore gameStates,
-        RoomMutationDeliveryGate gate, RoomCharacterSheetStore store, IGameRealtimeNotifier notifier) =>
+        RoomMutationDeliveryGate gate, RoomCharacterSheetStore store, IGameRealtimeNotifier notifier, RoomScenarioCatalog scenarios) =>
         gate.RunAsync(roomId, async () =>
         {
             var denied = Authorize(roomId, request, sessions, rooms, out var session, out var room);
@@ -237,7 +238,10 @@ internal static class CharacterRoomApi
             }
 
             var result = await games.InitializeAsync(new InitializeGameCommand(
-                roomId, session.PlayerId, sheets.Select(CharacterRuntimeMapper.ToInitializeCharacterCommand).ToArray()));
+                roomId, session.PlayerId, sheets.Select(CharacterRuntimeMapper.ToInitializeCharacterCommand).ToArray())
+            {
+                PinnedScenario = scenarios.GetPinned(roomId)
+            });
             if (!result.IsSuccess)
             {
                 return Error(409, "character_initialize_rejected");

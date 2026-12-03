@@ -73,7 +73,7 @@ function inspectCatalogScenario(summary: ScenarioPublicSummary): void {
 }
 
 async function handleSelectScenario(summary: ScenarioPublicSummary): Promise<void> {
-  if (!props.isHost || isBusy.value) return;
+  if (!props.isHost || isBusy.value || props.selectedRef) return;
   errorMessage.value = '';
   statusMessage.value = '';
 
@@ -221,7 +221,7 @@ async function handleConfirmImport(): Promise<void> {
             v-if="isHost"
             type="button"
             class="primary-button"
-            :disabled="isBusy || isPinned(item.ref)"
+            :disabled="isBusy || selectedRef !== null"
             :data-testid="`scenario-select-btn-${item.ref.scenarioId}-v${item.ref.version}`"
             @click="handleSelectScenario(item)"
           >

@@ -13,6 +13,8 @@ import { RoomsApi } from '../api/rooms';
 import AiNarrativePanel from './AiNarrativePanel.vue';
 import HostAiConfigPanel from './HostAiConfigPanel.vue';
 import RoomCharacterSetup from './RoomCharacterSetup.vue';
+import RoomScenarioSetup from './RoomScenarioSetup.vue';
+import ScenarioSceneView from '../scenario/ScenarioSceneView.vue';
 import { ApiRequestError, safeApiMessage } from '../api/client';
 import {
   isValidNarrativeView,
@@ -211,7 +213,7 @@ async function resolveCheck(
 async function searchInvestigation(
   props: { room: RoomSnapshot; api: RoomsApi; token: string },
   snapshot: GameSnapshot,
-  action: InvestigationActionSnapshot,
+  action: Pick<InvestigationActionSnapshot, 'characterId' | 'actionId'>,
 ): Promise<void> {
   gameBusy.value = true;
   gameError.value = '';
@@ -250,10 +252,22 @@ async function searchInvestigation(
   }
 }
 
+function attemptScenarioAction(snapshot: GameSnapshot, actionId: string): void {
+  const characterId = ownCharacter.value?.characterId;
+  if (gameBusy.value || !characterId || !snapshot.scenario?.availableActions.some((action) => action.actionId === actionId)) return;
+  void searchInvestigation({ room: room.value, api: api.value, token: token.value }, snapshot, { characterId, actionId });
+}
+
+function useScenarioExit(snapshot: GameSnapshot, exitId: string): void {
+  const characterId = ownCharacter.value?.characterId;
+  if (gameBusy.value || !characterId || !snapshot.scenario?.availableExits.some((exit) => exit.exitId === exitId)) return;
+  void travelInvestigation({ room: room.value, api: api.value, token: token.value }, snapshot, { characterId, exitId });
+}
+
 async function travelInvestigation(
   props: { room: RoomSnapshot; api: RoomsApi; token: string },
   snapshot: GameSnapshot,
-  exit: InvestigationExitSnapshot,
+  exit: Pick<InvestigationExitSnapshot, 'characterId' | 'exitId'>,
 ): Promise<void> {
   gameBusy.value = true;
   gameError.value = '';
@@ -926,7 +940,14 @@ onBeforeUnmount(() => {
           </template>
         </section>
         <p v-if="gameSnapshot.lastCheck" class="last-check" data-testid="last-check">最近检定：{{ displayLabel(gameSnapshot.lastCheck.checkKey) }} · {{ displayLabel(gameSnapshot.lastCheck.successLevel) }} · {{ gameSnapshot.lastCheck.passed ? '成功' : '失败' }} · 骰点 {{ gameSnapshot.lastCheck.roll }}</p>
-        <section v-if="gameSnapshot.investigation" class="investigation-panel" data-testid="investigation-panel">
+        <ScenarioSceneView
+          v-if="gameSnapshot.scenario"
+          :projection="gameSnapshot.scenario"
+          :busy="busy || gameBusy"
+          @attempt-action="attemptScenarioAction(gameSnapshot, $event)"
+          @travel-exit="useScenarioExit(gameSnapshot, $event)"
+        />
+        <section v-else-if="gameSnapshot.investigation" class="investigation-panel" data-testid="investigation-panel">
           <p class="card-kicker">调查 · {{ gameSnapshot.investigation.sceneLabel ?? gameSnapshot.investigation.sceneId }}</p>
           <div v-if="gameSnapshot.investigation.availableActions.length > 0" class="investigation-actions" data-testid="investigation-actions">
             <button
@@ -985,6 +1006,12 @@ onBeforeUnmount(() => {
         </section>
       </template>
       <template v-else>
+        <RoomScenarioSetup
+          v-if="typeof api.getScenarioCatalog === 'function' && typeof api.scenarioAdapter === 'function'"
+          :key="room.roomId + ':' + currentPlayerId"
+          :room-id="room.roomId" :token="token" :api="api"
+          :is-host="room.hostPlayerId === currentPlayerId" :busy="busy || gameBusy"
+        />
         <RoomCharacterSetup
           v-if="typeof api.getCharacterSheets === 'function'"
           :key="room.roomId + ':' + currentPlayerId"

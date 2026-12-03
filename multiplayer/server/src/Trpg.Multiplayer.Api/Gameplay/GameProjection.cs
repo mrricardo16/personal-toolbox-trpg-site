@@ -1,3 +1,5 @@
+using Trpg.Multiplayer.Api.Scenario;
+
 namespace Trpg.Multiplayer.Api.Gameplay;
 
 public sealed record CharacterSnapshot(
@@ -24,10 +26,13 @@ public sealed record GameSnapshot(
     IReadOnlyList<CharacterSnapshot> Characters,
     GameCheckRecord? LastCheck = null,
     CombatSnapshot? Combat = null,
-    InvestigationSnapshot? Investigation = null);
+    InvestigationSnapshot? Investigation = null,
+    ScenarioViewerProjection? Scenario = null);
 
 public static class GameProjection
 {
+    private static readonly ScenarioProgressionEngine ScenarioEngine = new();
+
     public static GameSnapshot Build(MultiplayerGameState state, Guid viewerPlayerId, bool isHost = false)
     {
         return new GameSnapshot(
@@ -56,7 +61,33 @@ public static class GameProjection
                 .ToArray(),
             IsHostObserver(state.Combat, viewerPlayerId, isHost) ? null : state.LastCheck,
             BuildCombat(state.Combat, viewerPlayerId, isHost),
-            BuildInvestigation(state, viewerPlayerId));
+            state.Scenario is null ? BuildInvestigation(state, viewerPlayerId) : null,
+            BuildScenario(state, viewerPlayerId, isHost));
+    }
+
+    private static ScenarioViewerProjection? BuildScenario(MultiplayerGameState state, Guid viewerPlayerId, bool isHost)
+    {
+        if (state.Scenario is not { } scenario || viewerPlayerId == Guid.Empty)
+        {
+            return null;
+        }
+
+        var caller = isHost
+            ? ScenarioCallerContext.ForHost(state.RoomId, viewerPlayerId)
+            : ScenarioCallerContext.ForMember(state.RoomId, viewerPlayerId);
+        var ownedCharacter = state.Characters.SingleOrDefault(character => character.OwnerPlayerId == viewerPlayerId);
+        var projection = ScenarioEngine.BuildViewerProjection(
+            scenario.Package, scenario.Progression, caller,
+            ownedCharacter is not null && InvestigationDefinition.IsCharacterHealthyForInvestigation(ownedCharacter),
+            state.Combat is { Active: true }).Projection;
+        return projection is null || ownedCharacter is null
+            ? projection
+            : projection with
+            {
+                AvailableActions = projection.AvailableActions
+                    .Where(action => ownedCharacter.CheckValues.TryGetValue(action.RuntimeCheckKey, out var target) && target is >= 1 and <= 100)
+                    .ToArray()
+            };
     }
 
     private static InvestigationSnapshot? BuildInvestigation(MultiplayerGameState state, Guid viewerPlayerId)

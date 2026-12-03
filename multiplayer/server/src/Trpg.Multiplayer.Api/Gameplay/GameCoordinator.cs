@@ -1,12 +1,14 @@
 using System.Collections.Concurrent;
 using Trpg.Multiplayer.Api.Realtime;
 using Trpg.Multiplayer.Api.Rooms;
+using Trpg.Multiplayer.Api.Scenario;
 
 namespace Trpg.Multiplayer.Api.Gameplay;
 
 public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatResolutionCoordinator, IInternalNpcCombatTurnExecutor
 {
     private const long InitialRevision = 1;
+    private static readonly ScenarioProgressionEngine ScenarioEngine = new();
     private const int MaxCombatParticipants = 16;
     private const int MaxCombatHistory = 120;
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> gameLocks = new();
@@ -488,7 +490,7 @@ public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatR
             state.Characters,
             state.LastCheck,
             session,
-            state.Investigation);
+            state.Investigation, state.Scenario);
         if (!stateStore.TryReplace(state, replacement))
         {
             return GameResult<StartCombatResult>.Failure(GameErrorCode.StateConflict);
@@ -1053,7 +1055,7 @@ public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatR
             characters ?? state.Characters,
             state.LastCheck,
             nextSession,
-            state.Investigation);
+            state.Investigation, state.Scenario);
 
         if (!stateStore.TryReplace(state, replacement))
         {
@@ -1093,7 +1095,7 @@ public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatR
             characters,
             state.LastCheck,
             session,
-            state.Investigation);
+            state.Investigation, state.Scenario);
         var dyingRngBegan = WillRollDyingCheckAtRoundWrap(stateAfterDamage, session);
         var wrapped = AdvanceTurn(stateAfterDamage, session, session.ActionCounts, session.ResponseCounts);
         return new CombatDamageRepair(wrapped.Characters, wrapped.Session, dyingRngBegan);
@@ -1391,7 +1393,7 @@ public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatR
         IReadOnlyList<CharacterState>? characters = null)
     {
         var replacement = new MultiplayerGameState(
-            state.RoomId, state.Revision + 1, state.Status, state.CreatedAt, characters ?? state.Characters, state.LastCheck, session, state.Investigation);
+            state.RoomId, state.Revision + 1, state.Status, state.CreatedAt, characters ?? state.Characters, state.LastCheck, session, state.Investigation, state.Scenario);
         return stateStore.TryReplace(state, replacement)
             ? GameResult<T>.Success(resultFactory(replacement))
             : GameResult<T>.Failure(GameErrorCode.StateConflict);
@@ -1857,7 +1859,10 @@ public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatR
             InitialRevision,
             MultiplayerGameStatus.Active,
             DateTimeOffset.UtcNow,
-            characters);
+            characters,
+            scenario: command.PinnedScenario is { } package
+                ? new ScenarioGameState(package, ScenarioEngine.CreateInitialState(package))
+                : null);
 
         return stateStore.TryAdd(state)
             ? GameResult<MultiplayerGameState>.Success(state)
@@ -1928,7 +1933,7 @@ public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatR
             state.Characters,
             record,
             state.Combat,
-            state.Investigation);
+            state.Investigation, state.Scenario);
         if (!stateStore.TryReplace(state, replacement))
         {
             return GameResult<GameCheckResult>.Failure(GameErrorCode.StateConflict);
@@ -1996,7 +2001,7 @@ public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatR
             state.Characters.Select(candidate => candidate.CharacterId == character.CharacterId ? candidate.WithHealth(resolution.State) : candidate),
             state.LastCheck,
             combat,
-            state.Investigation);
+            state.Investigation, state.Scenario);
         if (!stateStore.TryReplace(state, replacement))
         {
             return GameResult<HpDamageResult>.Failure(GameErrorCode.StateConflict);
@@ -2105,7 +2110,7 @@ public sealed partial class GameCoordinator : IGameCoordinator, IInternalCombatR
             state.Characters.Select(candidate => candidate.CharacterId == character.CharacterId ? candidate.WithHealth(resolution.State) : candidate),
             state.LastCheck,
             state.Combat,
-            state.Investigation);
+            state.Investigation, state.Scenario);
         if (!stateStore.TryReplace(state, replacement))
         {
             return GameResult<HealthStabilizationResult>.Failure(GameErrorCode.StateConflict);
