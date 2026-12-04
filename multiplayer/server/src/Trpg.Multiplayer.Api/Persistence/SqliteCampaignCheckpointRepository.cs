@@ -20,7 +20,6 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
     private const int SqliteErrorCodeBusy = 5;
     private const int SqliteErrorCodeLocked = 6;
     private const int SqliteErrorCodeCorrupt = 11;
-    private const int SqliteErrorCodeConstraint = 19;
     private const int SqliteErrorCodeFormat = 24;
     private const int SqliteErrorCodeNotADb = 26;
     private const int MaxBusyRetries = 6;
@@ -389,15 +388,6 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                 {
                     await DelayForBusyRetryAsync(attempt, cancellationToken);
                     continue;
-                }
-
-                if (IsConstraintViolation(ex))
-                {
-                    return Fail<SavedCheckpointReceipt>(
-                        expectedCheckpointRevision == 0
-                            ? CheckpointErrorCode.AlreadyExists
-                            : CheckpointErrorCode.StaleCheckpointRevision,
-                        campaignId: envelope.CampaignId);
                 }
 
                 return Fail<SavedCheckpointReceipt>(
@@ -1105,12 +1095,6 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
     {
         var sqlite = FindSqliteException(ex);
         return sqlite is { SqliteErrorCode: SqliteErrorCodeBusy or SqliteErrorCodeLocked };
-    }
-
-    private static bool IsConstraintViolation(Exception ex)
-    {
-        var sqlite = FindSqliteException(ex);
-        return sqlite is { SqliteErrorCode: SqliteErrorCodeConstraint };
     }
 
     private static CheckpointErrorCode ClassifyStorageException(Exception ex, bool isSchemaProbe)

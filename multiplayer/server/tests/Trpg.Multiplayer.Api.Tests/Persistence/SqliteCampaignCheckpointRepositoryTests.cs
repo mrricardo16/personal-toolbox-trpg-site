@@ -282,6 +282,49 @@ public sealed class SqliteCampaignCheckpointRepositoryTests
         Assert.Equal(CheckpointErrorCode.NotFound, (await repo.LoadRevisionAsync(rev1.CampaignId, 2)).Error);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HistoryInsertConstraint_RollsBackAndReturnsStorageUnavailable(bool isUpdate)
+    {
+        using var scope = new TempSqliteDatabaseScope();
+        var repository = scope.CreateRepository();
+        Assert.True((await repository.InitializeAsync()).IsSuccess);
+
+        var initial = PersistenceTestSamples.CreateValidEnvelope(checkpointRevision: 1);
+        if (isUpdate)
+        {
+            Assert.True((await repository.SaveAsync(initial, expectedCheckpointRevision: 0)).IsSuccess);
+        }
+
+        var candidate = isUpdate ? PersistenceTestSamples.AdvanceRevision(initial, nextCheckpointRevision: 2) : initial;
+        var expectedRevision = isUpdate ? 1 : 0;
+        await ExecuteRawSqlAsync(scope.DatabasePath, """
+            CREATE TRIGGER reject_revision_history BEFORE INSERT ON campaign_checkpoint_revisions
+            BEGIN SELECT RAISE(ABORT, 'Test-only history write error'); END;
+            """);
+
+        var failed = await repository.SaveAsync(candidate, expectedRevision);
+        Assert.Equal(CheckpointErrorCode.StorageUnavailable, failed.Error);
+        Assert.Null(failed.CurrentCheckpointRevision);
+        Assert.Equal(CheckpointErrorCode.NotFound,
+            (await repository.LoadRevisionAsync(initial.CampaignId, candidate.CheckpointRevision)).Error);
+
+        var latest = await repository.LoadLatestAsync(initial.CampaignId);
+        if (isUpdate)
+        {
+            Assert.True(latest.IsSuccess);
+            Assert.Equal(1, latest.Value!.Envelope.CheckpointRevision);
+        }
+        else
+        {
+            Assert.Equal(CheckpointErrorCode.NotFound, latest.Error);
+        }
+
+        await ExecuteRawSqlAsync(scope.DatabasePath, "DROP TRIGGER reject_revision_history;");
+        Assert.True((await repository.SaveAsync(candidate, expectedRevision)).IsSuccess);
+    }
+
     [Fact]
     public async Task CorruptionDetection_TamperedPayloadHashMetadataOrHeader_FailsClosedWithoutFallback()
     {
