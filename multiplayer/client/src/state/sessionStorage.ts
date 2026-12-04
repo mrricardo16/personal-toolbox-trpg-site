@@ -17,7 +17,12 @@ export function savePlayerSession(session: PlayerSession): boolean {
 }
 
 export function restorePlayerSession(): PlayerSession | null {
-  const raw = sessionStorage.getItem(playerSessionStorageKey);
+  let raw: string | null = null;
+  try {
+    raw = sessionStorage.getItem(playerSessionStorageKey);
+  } catch {
+    return null;
+  }
   if (!raw) {
     return null;
   }

@@ -39,5 +39,11 @@ describe('player session storage', () => {
 
     expect(savePlayerSession({ roomId: 'room-1', playerId: 'player-1', playerSessionToken: 'token' })).toBe(false);
     setItem.mockRestore();
+
+    const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('Blocked', 'SecurityError');
+    });
+    expect(restorePlayerSession()).toBeNull();
+    getItem.mockRestore();
   });
 });

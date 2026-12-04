@@ -55,7 +55,38 @@ input::placeholder { color: #9ca5a4; }
 .quiet-button { width: 100%; margin-top: 10px; background: transparent; color: var(--red); }
 .quiet-button:hover { background: #f6e8e3; }
 .error-banner { margin: 18px 0 0; border-left: 4px solid var(--red); border-radius: 4px; padding: 11px 14px; color: #7d3030; background: #f9e8e3; font-size: 14px; }
-.success-banner { margin: 18px 0 0; border-left: 4px solid var(--green); border-radius: 4px; padding: 11px 14px; color: #216443; background: #e7f2ea; font-size: 14px; }
+.success-banner, .status-banner { margin: 18px 0 0; border-left: 4px solid var(--green); border-radius: 4px; padding: 11px 14px; color: #216443; background: #e7f2ea; font-size: 14px; }
+.lobby-banner-wrap { max-width: 1180px; margin: 16px auto 0; }
+.app-status-banner { margin-top: 0; }
+
+.recovery-card { grid-column: 1 / -1; }
+.recovery-role-group { margin: 20px 0 0; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; background: #faf7f0; }
+.recovery-role-group legend { padding: 0 6px; color: var(--muted); font-size: 12px; font-weight: 700; }
+.recovery-role-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 8px; }
+.recovery-role-option { display: flex; align-items: flex-start; gap: 10px; margin: 0; border: 1px solid var(--line); border-radius: 8px; padding: 12px; background: #fffefa; color: var(--ink); font-weight: 500; cursor: pointer; }
+.recovery-role-option.active { border-color: var(--blue); background: #edf5f1; }
+.recovery-role-option input[type="radio"] { width: auto; margin-top: 3px; flex: none; }
+.recovery-role-option strong { display: block; font-size: 14px; color: var(--ink); }
+.recovery-role-option small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; font-weight: 400; }
+.recovery-role-guide { margin-top: 14px; border-left: 4px solid var(--blue); border-radius: 4px; padding: 10px 14px; background: #eef4f2; color: var(--ink); font-size: 13px; }
+.recovery-role-guide p { margin: 0; }
+.recovery-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.input-with-action { display: flex; align-items: stretch; gap: 8px; }
+.input-with-action input { flex: 1; min-width: 0; }
+.inline-toggle-button { flex: none; min-height: 44px; border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; background: #f2f5f3; color: var(--blue-dark); font-size: 13px; font-weight: 700; white-space: nowrap; }
+.inline-toggle-button:hover { background: #e1ece8; }
+.field-hint { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
+.field-error { margin: 6px 0 0; color: var(--red); font-size: 12px; font-weight: 600; }
+input[aria-invalid="true"] { border-color: var(--red); background: #fff7f5; }
+
+.recovery-proof-card { margin-top: 16px; }
+.recovery-proof-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 4px 10px; background: #e7f2ea; color: var(--green); font-size: 12px; font-weight: 700; }
+.recovery-proof-copy { margin: 14px 0 8px; }
+.recovery-proof-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+.recovery-proof-actions .secondary-button, .recovery-proof-actions .quiet-button { margin-top: 0; width: 100%; justify-content: center; }
+.recovery-proof-value-box { margin-top: 12px; }
+.campaign-id-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+.campaign-id-row p { margin: 0; word-break: break-all; }
 
 .lobby-shell { padding-top: clamp(50px, 9vh, 100px); }
 .lobby-header { align-items: end; border-bottom: 1px solid var(--line); padding-bottom: 30px; }
@@ -98,7 +129,7 @@ input::placeholder { color: #9ca5a4; }
 @media (max-width: 720px) {
   .topline { font-size: 9px; }
   .form-grid, .lobby-grid { grid-template-columns: 1fr; margin-top: 38px; }
-  .ai-form-grid, .ai-actions { grid-template-columns: 1fr; }
+  .ai-form-grid, .ai-actions, .recovery-role-options, .recovery-fields, .recovery-proof-actions { grid-template-columns: 1fr; }
   .lobby-header { display: block; }
   .header-meta { justify-content: space-between; margin-top: 20px; }
   .player-list li { grid-template-columns: 36px minmax(0, 1fr); }

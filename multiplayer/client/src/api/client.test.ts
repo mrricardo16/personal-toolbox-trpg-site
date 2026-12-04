@@ -473,4 +473,61 @@ describe('RoomsApi', () => {
     expect(JSON.stringify(error)).not.toContain('sk-12345');
     expect(JSON.stringify(error)).not.toContain('internal exception text');
   });
+
+  it('posts only recoveryProof to /api/campaigns/{campaignId}/resume without extra fields or bearer header', async () => {
+    const campaignId = '15431224-9c8e-47a2-9ebb-447e4412fd08';
+    const recoveryProof = ['a'.repeat(32), 'b'.repeat(32), 'c'.repeat(64)].join('.');
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      playerId: 'player-1',
+      playerSessionToken: 'fresh-token',
+      recoveryProof: ['a'.repeat(32), 'b'.repeat(32), 'd'.repeat(64)].join('.'),
+      room: { roomId: 'room-1' },
+    }), { status: 200 }));
+    const api = new RoomsApi(new ApiClient(fetcher));
+
+    await api.resume({
+      campaignId,
+      recoveryProof,
+      ...({ role: 'host', playerId: 'spoofed', roomId: 'room-2' } as Record<string, unknown>),
+    });
+
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe(`/api/campaigns/${encodeURIComponent(campaignId)}/resume`);
+    expect(String(url)).not.toContain(recoveryProof);
+    expect(init?.method).toBe('POST');
+    expect(init?.headers).not.toHaveProperty('Authorization');
+    expect(JSON.parse(String(init?.body))).toEqual({ recoveryProof });
+  });
+
+  it.each([
+    [401, 'checkpoint_recovery_proof_rejected', 'Unauthorized'],
+    [409, 'checkpoint_host_must_resume', 'Room unavailable'],
+    [409, 'checkpoint_room_already_active', 'Room unavailable'],
+    [409, 'checkpoint_stale_revision', 'Room unavailable'],
+    [503, 'checkpoint_storage_unavailable', 'Server unavailable'],
+    [503, 'checkpoint_data_corrupted', 'Server unavailable'],
+    [503, 'checkpoint_storage_schema_incompatible', 'Server unavailable'],
+    [409, 'checkpoint_unsupported_combat_state', 'Room unavailable'],
+    [409, 'checkpoint_unsupported_runtime_state', 'Room unavailable'],
+    [503, 'checkpoint_operation_cancelled', 'Server unavailable'],
+  ] as const)('preserves allowlisted checkpoint error %s %s without leaking raw detail', async (status, code, safeCode) => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ code, detail: 'sqlite path /secret/db.sqlite', message: 'secret proof value' }),
+      { status },
+    ));
+    const api = new ApiClient(fetcher);
+
+    let caught: unknown;
+    try {
+      await api.request('/api/campaigns/15431224-9c8e-47a2-9ebb-447e4412fd08/resume', { method: 'POST' });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toMatchObject({ status, safeCode, serverCode: code });
+    expect(caught).not.toHaveProperty('detail');
+    expect(JSON.stringify(caught)).not.toContain('/secret/db.sqlite');
+    expect(JSON.stringify(caught)).not.toContain('secret proof value');
+  });
 });
