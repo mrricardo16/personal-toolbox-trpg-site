@@ -10,6 +10,47 @@ internal static class CampaignCheckpointApi
         const string path = "/api/rooms/{roomId:guid}/checkpoint";
         app.MapGet(path, GetAsync);
         app.MapPost(path, SaveAsync);
+        app.MapPost("/api/campaigns/{campaignId:guid}/resume", ResumeAsync);
+    }
+
+    private static Task<IResult> ResumeAsync(Guid campaignId, MemberResumeRequest? body, HttpContext context,
+        RoomMutationDeliveryGate gate, CampaignResumeRuntime runtime)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        if (campaignId == Guid.Empty || !MemberRecoveryProofs.TryReadIdentity(body?.RecoveryProof, out var roomId, out var playerId))
+        {
+            return Task.FromResult(Error(401, CheckpointErrorCodes.RecoveryProofRejected));
+        }
+
+        if (context.RequestServices.GetService<ICampaignCheckpointRepository>() is not { } repository)
+        {
+            return Task.FromResult(Error(503, CheckpointErrorCodes.StorageUnavailable));
+        }
+
+        return gate.RunAsync<IResult>(roomId, async () =>
+        {
+            var result = await runtime.ResumeUnderGateAsync(campaignId, roomId, playerId, body!.RecoveryProof!,
+                repository, context.RequestAborted);
+            if (result.IsSuccess)
+            {
+                return Results.Json(result.Value);
+            }
+
+            var status = result.Error switch
+            {
+                CheckpointErrorCode.RecoveryProofRejected => 401,
+                CheckpointErrorCode.RoomAlreadyActive or CheckpointErrorCode.HostMustResume
+                    or CheckpointErrorCode.StaleCheckpointRevision or CheckpointErrorCode.UnsupportedCombatState
+                    or CheckpointErrorCode.UnsupportedRuntimeState => 409,
+                _ => 503
+            };
+            return Error(status, result.ErrorCode!, result.CurrentCheckpointRevision);
+        });
+    }
+
+    internal sealed class MemberResumeRequest
+    {
+        public string? RecoveryProof { get; init; }
     }
 
     private static Task<IResult> GetAsync(Guid roomId, HttpRequest request, RoomMutationDeliveryGate gate,

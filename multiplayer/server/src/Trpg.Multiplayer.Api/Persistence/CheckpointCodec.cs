@@ -241,6 +241,10 @@ internal static class CheckpointCodec
             writer.WriteString("nickname", player.Nickname);
             writer.WriteBoolean("isHost", player.IsHost);
             writer.WriteBoolean("isReady", player.IsReady);
+            if (player.RecoveryVerifier is { } verifier)
+            {
+                writer.WriteString("recoveryVerifier", verifier);
+            }
             writer.WriteEndObject();
         }
 
@@ -1026,6 +1030,7 @@ internal static class CheckpointCodec
             string? nickname = null;
             bool? isHost = null;
             bool? isReady = null;
+            string? recoveryVerifier = null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
 
             while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
@@ -1046,6 +1051,9 @@ internal static class CheckpointCodec
                     case "isReady":
                         isReady = ReadBool(ref reader);
                         break;
+                    case "recoveryVerifier":
+                        recoveryVerifier = ReadRequiredString(ref reader);
+                        break;
                     default:
                         throw new CodecParseException(CheckpointErrorCode.InvalidPayload);
                 }
@@ -1056,7 +1064,7 @@ internal static class CheckpointCodec
                 throw new CodecParseException(CheckpointErrorCode.InvalidPayload);
             }
 
-            list.Add(new RoomMemberCheckpointRecord(playerId.Value, nickname, isHost.Value, isReady.Value));
+            list.Add(new RoomMemberCheckpointRecord(playerId.Value, nickname, isHost.Value, isReady.Value, recoveryVerifier));
         }
 
         return list;

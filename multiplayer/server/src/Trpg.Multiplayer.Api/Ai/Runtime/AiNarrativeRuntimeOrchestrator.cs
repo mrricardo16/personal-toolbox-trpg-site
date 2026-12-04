@@ -1040,6 +1040,23 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
         }
     }
 
+    internal bool TryRestoreCheckpointUnderGate(RoomSession room, long gameRevision, AiNarrativeHistory history)
+    {
+        lock (_roomsLock)
+        {
+            if (_rooms.ContainsKey(room.RoomId))
+            {
+                return false;
+            }
+
+            return history.Sequence == AiNarrativeHistoryProtocol.InitialSequence
+                || (_rooms.Count < AiNarrativeBatchScheduler.MaxTrackedRooms
+                    && _rooms.TryAdd(room.RoomId, new(history, gameRevision, RoomMembershipSnapshot.Capture(room))));
+        }
+    }
+
+    internal void RemoveRestoredCheckpointUnderGate(Guid roomId) => RemoveRoomRuntime(roomId);
+
     internal (AiNarrativeHistory? History, bool HasInFlight, bool HasDeclarations) CaptureForCheckpointUnderGate(Guid roomId)
     {
         var runtime = TryGetRoomRuntime(roomId);

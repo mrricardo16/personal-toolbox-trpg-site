@@ -105,12 +105,13 @@ internal sealed class CheckpointEnvelope
 
 internal sealed class RoomMemberCheckpointRecord
 {
-    public RoomMemberCheckpointRecord(Guid playerId, string nickname, bool isHost, bool isReady)
+    public RoomMemberCheckpointRecord(Guid playerId, string nickname, bool isHost, bool isReady, string? recoveryVerifier = null)
     {
         PlayerId = playerId;
         Nickname = nickname;
         IsHost = isHost;
         IsReady = isReady;
+        RecoveryVerifier = recoveryVerifier;
     }
 
     public Guid PlayerId { get; }
@@ -120,6 +121,8 @@ internal sealed class RoomMemberCheckpointRecord
     public bool IsHost { get; }
 
     public bool IsReady { get; }
+
+    public string? RecoveryVerifier { get; }
 
     public override string ToString() =>
         $"RoomMemberCheckpointRecord(PlayerId={PlayerId:D}, IsHost={IsHost}, IsReady={IsReady})";

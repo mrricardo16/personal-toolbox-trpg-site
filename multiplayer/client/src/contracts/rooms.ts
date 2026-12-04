@@ -36,6 +36,11 @@ export interface JoinRoomRequest {
   nickname: string;
 }
 
+export interface ResumeCampaignRequest {
+  campaignId: string;
+  recoveryProof: string;
+}
+
 export interface SetReadyRequest {
   isReady: boolean;
 }
@@ -46,12 +51,14 @@ export interface RoomCreatedResponse {
   playerId: string;
   playerSessionToken: string;
   room: RoomSnapshot;
+  recoveryProof?: string;
 }
 
 export interface RoomJoinedResponse {
   playerId: string;
   playerSessionToken: string;
   room: RoomSnapshot;
+  recoveryProof?: string;
 }
 
 export interface RoomClosedResponse {

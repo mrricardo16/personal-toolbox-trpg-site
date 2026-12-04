@@ -206,6 +206,19 @@ public sealed class Coc7CharacterCreationService : ICoc7CharacterCreationService
             importedFromLegacySp: importedFromLegacySp);
     }
 
+    internal ValidatedCharacterSheetV1? RebuildCheckpointSheet(CharacterCreationContext context, CharacterSheetDraftV1 draft)
+    {
+        // The checkpoint already records the server-validated roll outcomes. Live roll tickets are transient.
+        if (ValidateEnvelopeAndProfile(draft, out var profile).Count > 0
+            || ValidateAttributesAndLuck(draft.Attributes, draft.Luck, draft.CreationMethod).Count > 0)
+        {
+            return null;
+        }
+
+        return ValidateOccupationAndBuildSheet(context, profile!, draft, Coc7HouseRules.Default,
+            coc5TicketId: null, coc5CandidateIndex: null, luckTicketId: null, importedFromLegacySp: false).Value;
+    }
+
     private ValidatedCharacterSheetV1 BuildValidatedSheet(
         CharacterCreationContext context,
         CharacterProfileDraft normalizedProfile,

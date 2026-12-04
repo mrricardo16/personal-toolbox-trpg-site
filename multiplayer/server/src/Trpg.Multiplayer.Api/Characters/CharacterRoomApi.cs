@@ -59,6 +59,20 @@ internal sealed class RoomCharacterSheetStore
         }
     }
 
+    internal bool TryRestoreRoom(Guid roomId, IReadOnlyList<ValidatedCharacterSheetV1> restored)
+    {
+        lock (sync)
+        {
+            if (restored.Count == 0)
+            {
+                return !sheets.ContainsKey(roomId);
+            }
+
+            return sheets.Count < MaxRooms
+                && sheets.TryAdd(roomId, restored.ToDictionary(sheet => sheet.OwnerPlayerId));
+        }
+    }
+
     internal bool HasAny(Guid roomId)
     {
         lock (sync)

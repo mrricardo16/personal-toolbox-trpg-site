@@ -50,6 +50,17 @@ internal sealed class ScenarioRuntimeCheckpointV1
             state.Attempts, state.DiscoveredClues, state.TriggeredPublicEventIds);
     }
 
+    internal ScenarioGameState Restore(DateTimeOffset importedAtUtc)
+    {
+        // The adapter validates the canonical definition, its hash and all progression records first.
+        var parsed = ScenarioJsonImporter.ParseAndValidate(CanonicalDefinition);
+        var reference = parsed.Ref!;
+        var package = new ScenarioPackage(reference, parsed.Definition!, importedAtUtc, ImportedByPlayerId: null);
+        var progression = new ScenarioProgressionState(reference, CurrentSceneId, TransitionCount,
+            ProgressionRevision, Attempts, OwnerClues, TriggeredPublicEventIds);
+        return new(package, progression);
+    }
+
     internal void Write(Utf8JsonWriter writer) =>
         writer.WriteRawValue(JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions));
 

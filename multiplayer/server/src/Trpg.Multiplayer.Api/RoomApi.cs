@@ -54,7 +54,8 @@ public static class RoomApi
         return Results.Ok(RoomSnapshotMapper.ToSnapshot(room, inviteCodes));
     }
 
-    private static async Task<IResult> CreateAsync(CreateRoomRequest? request, RoomCoordinator coordinator, IInviteCodeRegistry inviteCodes, IPlayerSessionStore sessions)
+    private static async Task<IResult> CreateAsync(CreateRoomRequest? request, RoomCoordinator coordinator, IInviteCodeRegistry inviteCodes, IPlayerSessionStore sessions,
+        MemberRecoveryProofs recoveryProofs, HttpContext context)
     {
         if (request is not { Nickname: { } nickname } || !IsValid(nickname) || request.MaxPlayers <= 0)
         {
@@ -75,13 +76,15 @@ public static class RoomApi
             return Results.StatusCode((int)HttpStatusCode.ServiceUnavailable);
         }
 
+        context.Response.Headers.CacheControl = "no-store";
         var token = sessions.Create(playerId, room.RoomId, true);
         return Results.Created($"/api/rooms/{room.RoomId}", new RoomCreatedResponse(
             room.RoomId,
             inviteCode,
             playerId,
             token,
-            RoomSnapshotMapper.ToSnapshot(room, inviteCodes)));
+            RoomSnapshotMapper.ToSnapshot(room, inviteCodes),
+            recoveryProofs.Issue(room.RoomId, playerId)));
     }
 
     private static async Task<IResult> JoinAsync(
@@ -91,7 +94,9 @@ public static class RoomApi
         IPlayerSessionStore sessions,
         IRoomRealtimeNotifier notifier,
         RoomMutationDeliveryGate mutationGate,
-        IGameStateStore gameStates)
+        IGameStateStore gameStates,
+        MemberRecoveryProofs recoveryProofs,
+        HttpContext context)
     {
         if (request is not { Nickname: { } nickname, InviteCode: { } suppliedInviteCode } || !IsValid(nickname) || string.IsNullOrWhiteSpace(suppliedInviteCode))
         {
@@ -127,7 +132,8 @@ public static class RoomApi
             var snapshot = RoomSnapshotMapper.ToSnapshot(result.Value!, inviteCodes);
             var player = snapshot.Players.Single(candidate => candidate.PlayerId == playerId);
             await notifier.PublishMemberJoinedAsync(snapshot, player);
-            return Results.Ok(new RoomJoinedResponse(playerId, token, snapshot));
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Ok(new RoomJoinedResponse(playerId, token, snapshot, recoveryProofs.Issue(roomId, playerId)));
         });
     }
 
@@ -141,7 +147,9 @@ public static class RoomApi
         RoomMutationDeliveryGate mutationGate,
         IGameCoordinator games,
         IGameStateStore gameStates,
-        IRoomStore rooms)
+        IRoomStore rooms,
+        MemberRecoveryProofs recoveryProofs,
+        CampaignResumeRuntime resume)
     {
         if (!TryGetSession(request, sessions, out var token, out var session))
         {
@@ -155,8 +163,8 @@ public static class RoomApi
 
         return await mutationGate.RunAsync(roomId, async () =>
         {
+            rooms.TryGet(roomId, out var activeRoom);
             if (gameStates.Exists(roomId)
-                && rooms.TryGet(roomId, out var activeRoom)
                 && activeRoom is not null
                 && activeRoom.HostPlayerId != session.PlayerId)
             {
@@ -178,6 +186,11 @@ public static class RoomApi
                     request.HttpContext.RequestServices.GetRequiredService<RoomCharacterSheetStore>().RemoveRoom(roomId);
                     request.HttpContext.RequestServices.GetRequiredService<RoomScenarioCatalog>().RemoveRoom(roomId);
                     request.HttpContext.RequestServices.GetRequiredService<CampaignCheckpointRuntime>().RemoveRoom(roomId);
+                    resume.RemoveRoomUnderGate(roomId);
+                    foreach (var player in activeRoom?.Players ?? [])
+                    {
+                        recoveryProofs.Remove(roomId, player.PlayerId);
+                    }
                     request.HttpContext.RequestServices.GetRequiredService<ICoc7RollTicketService>().ClearRoom(roomId);
                     await games.RemoveAsync(roomId);
                     await notifier.PublishRoomClosedAsync(roomId);
@@ -200,6 +213,7 @@ public static class RoomApi
             finally
             {
                 sessions.Remove(token!);
+                recoveryProofs.Remove(roomId, session.PlayerId);
             }
 
             return Results.Ok(snapshot);
@@ -458,8 +472,8 @@ public sealed class UpdateRoomAiConfigurationRequest
     public string? ApiKey { get; init; }
 }
 
-public sealed record RoomCreatedResponse(Guid RoomId, string InviteCode, Guid PlayerId, string PlayerSessionToken, RoomSnapshot Room);
-public sealed record RoomJoinedResponse(Guid PlayerId, string PlayerSessionToken, RoomSnapshot Room);
+public sealed record RoomCreatedResponse(Guid RoomId, string InviteCode, Guid PlayerId, string PlayerSessionToken, RoomSnapshot Room, string? RecoveryProof = null);
+public sealed record RoomJoinedResponse(Guid PlayerId, string PlayerSessionToken, RoomSnapshot Room, string? RecoveryProof = null);
 public sealed record RoomSnapshot(
     Guid RoomId,
     string InviteCode,

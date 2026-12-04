@@ -2,6 +2,7 @@ using Trpg.Multiplayer.Api.Ai.Narrative;
 using Trpg.Multiplayer.Api.Ai.Proposals;
 using Trpg.Multiplayer.Api.Gameplay;
 using Trpg.Multiplayer.Api.Rooms;
+using Trpg.Multiplayer.Api.Scenario;
 
 namespace Trpg.Multiplayer.Api.Persistence;
 
@@ -21,7 +22,8 @@ internal sealed class CanonicalCheckpointCaptureInput
         IEnumerable<OwnerPrivateClueCheckpointRecord>? additionalOwnerClues = null,
         bool hasInFlightAiOperation = false,
         bool hasPendingNarrativeDeclarations = false,
-        bool omitProviderConfiguration = false)
+        bool omitProviderConfiguration = false,
+        IReadOnlyDictionary<Guid, string>? recoveryVerifiers = null)
     {
         CampaignId = campaignId;
         CheckpointRevision = checkpointRevision;
@@ -37,6 +39,7 @@ internal sealed class CanonicalCheckpointCaptureInput
         HasInFlightAiOperation = hasInFlightAiOperation;
         HasPendingNarrativeDeclarations = hasPendingNarrativeDeclarations;
         OmitProviderConfiguration = omitProviderConfiguration;
+        RecoveryVerifiers = recoveryVerifiers;
     }
 
     public Guid CampaignId { get; }
@@ -66,6 +69,8 @@ internal sealed class CanonicalCheckpointCaptureInput
     public bool HasPendingNarrativeDeclarations { get; }
 
     public bool OmitProviderConfiguration { get; }
+
+    public IReadOnlyDictionary<Guid, string>? RecoveryVerifiers { get; }
 
     public override string ToString() =>
         $"CanonicalCheckpointCaptureInput(CampaignId={CampaignId:D}, CheckpointRevision={CheckpointRevision}, HasInFlightAi={HasInFlightAiOperation}, HasPendingDecl={HasPendingNarrativeDeclarations})";
@@ -168,7 +173,7 @@ internal static class CanonicalCheckpointAdapter
             return CheckpointOperationResult<CheckpointEnvelope>.Failure(CheckpointErrorCode.InvalidEnvelope);
         }
 
-        var roomSection = CaptureRoomMembership(input.Room, input.OmitProviderConfiguration);
+        var roomSection = CaptureRoomMembership(input.Room, input.OmitProviderConfiguration, input.RecoveryVerifiers);
         var gameResult = CaptureCanonicalGame(input.GameState);
         if (!gameResult.IsSuccess)
         {
@@ -242,11 +247,6 @@ internal static class CanonicalCheckpointAdapter
         }
 
         var validEnvelope = envelope!;
-        if (validEnvelope.ScenarioRuntime is not null)
-        {
-            return CheckpointOperationResult<RestoredCanonicalCampaignState>.Failure(CheckpointErrorCode.UnsupportedRuntimeState);
-        }
-
         if (!string.Equals(validEnvelope.CanonicalGame.CombatStateKind, CheckpointProtocol.CombatStateKindNone, StringComparison.Ordinal))
         {
             return CheckpointOperationResult<RestoredCanonicalCampaignState>.Failure(CheckpointErrorCode.UnsupportedCombatState);
@@ -297,7 +297,8 @@ internal static class CanonicalCheckpointAdapter
             restoredCharactersResult.Value!,
             lastCheck,
             combat: null,
-            restoredInvestigationResult.Value!);
+            restoredInvestigationResult.Value!,
+            validEnvelope.ScenarioRuntime?.Restore(validEnvelope.CreatedAtUtc));
 
         return CheckpointOperationResult<RestoredCanonicalCampaignState>.Success(
             new RestoredCanonicalCampaignState(
@@ -314,7 +315,8 @@ internal static class CanonicalCheckpointAdapter
                 validEnvelope.PrivateKnowledge.AdditionalOwnerClues));
     }
 
-    private static RoomMembershipCheckpointSection CaptureRoomMembership(RoomSession room, bool omitProviderConfiguration)
+    private static RoomMembershipCheckpointSection CaptureRoomMembership(RoomSession room, bool omitProviderConfiguration,
+        IReadOnlyDictionary<Guid, string>? recoveryVerifiers)
     {
         var players = new RoomMemberCheckpointRecord[room.Players.Count];
         for (var i = 0; i < room.Players.Count; i++)
@@ -325,7 +327,8 @@ internal static class CanonicalCheckpointAdapter
                 player.PlayerId,
                 player.Nickname,
                 player.IsHost,
-                player.IsReady);
+                player.IsReady,
+                recoveryVerifiers?.GetValueOrDefault(player.PlayerId));
         }
 
         // Only non-secret provider metadata is persisted; credentials and CredentialPresent are never persisted.

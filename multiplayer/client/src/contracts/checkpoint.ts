@@ -1,4 +1,5 @@
 export interface CheckpointSummary {
+  campaignId: string;
   checkpointRevision: number;
   gameRevision: number;
 }
@@ -10,6 +11,10 @@ export interface CheckpointStatus {
 
 const checkpointErrorCodes = [
   'checkpoint_stale_revision',
+  'checkpoint_recovery_proof_rejected',
+  'checkpoint_room_already_active',
+  'checkpoint_host_must_resume',
+  'checkpoint_data_corrupted',
   'checkpoint_already_exists',
   'checkpoint_unsupported_combat_state',
   'checkpoint_unsupported_runtime_state',

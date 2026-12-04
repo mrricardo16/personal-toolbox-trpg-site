@@ -32,6 +32,24 @@ describe('lobby views', () => {
     expect(wrapper.emitted('create')?.[0]).toEqual([{ nickname: 'Host', maxPlayers: 4 }]);
   });
 
+  it('sends only the campaign id and masked proof, then clears the input', async () => {
+    const wrapper = mount(HomeView, { props: { busy: false, errorMessage: '' } });
+    const input = wrapper.get<HTMLInputElement>('#recovery-proof');
+    const form = wrapper.findAll('form')[2];
+    await form.trigger('submit');
+    expect(wrapper.get('[role=alert]').text()).toContain('请输入有效的战役编号和个人恢复凭证');
+    expect(wrapper.emitted('resume')).toBeUndefined();
+
+    const campaignId = '15431224-9c8e-47a2-9ebb-447e4412fd08';
+    const recoveryProof = ['a'.repeat(32), 'b'.repeat(32), 'c'.repeat(64)].join('.');
+    expect(input.attributes('type')).toBe('password');
+    await wrapper.get('#campaign-id').setValue(campaignId);
+    await input.setValue(recoveryProof);
+    await form.trigger('submit');
+    expect(wrapper.emitted('resume')).toEqual([[{ campaignId, recoveryProof }]]);
+    expect(input.element.value).toBe('');
+  });
+
   it('renders server snapshot players and distinguishes host controls', () => {
     const wrapper = mount(LobbyView, {
       props: {

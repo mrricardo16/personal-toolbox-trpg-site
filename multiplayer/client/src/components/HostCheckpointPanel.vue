@@ -95,12 +95,15 @@ onBeforeUnmount(() => { scope++; });
 <template>
   <section class="card game-card" data-testid="host-checkpoint-panel">
     <h2>战役存档</h2>
-    <p class="muted-copy">存档保存在服务器。暂不支持从存档续团。</p>
+    <p class="muted-copy">首次保存后，请将战役编号分享给原成员。服务重启后，由房主先恢复战役。</p>
     <p v-if="status?.enabled === false" class="muted-copy">服务器尚未启用战役存档。</p>
     <p v-else-if="status?.checkpoint" class="muted-copy">
       最近存档：第 {{ status.checkpoint.checkpointRevision }} 版（游戏第 {{ status.checkpoint.gameRevision }} 版）
     </p>
-    <p v-else-if="status?.enabled" class="muted-copy">此战役尚未存档。</p>
+    <p v-if="status?.checkpoint?.campaignId" class="muted-copy">
+      战役编号 <code>{{ status.checkpoint.campaignId }}</code>
+    </p>
+    <p v-if="status?.enabled && !status.checkpoint" class="muted-copy">此战役尚未存档。</p>
     <button v-if="status?.enabled" class="secondary-button" type="button" data-testid="checkpoint-save"
       :disabled="busy" @click="save">保存当前战役</button>
     <button class="quiet-button" type="button" data-testid="checkpoint-refresh"

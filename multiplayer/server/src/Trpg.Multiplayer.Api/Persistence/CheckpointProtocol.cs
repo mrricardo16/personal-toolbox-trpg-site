@@ -68,6 +68,9 @@ internal static class CheckpointProtocol
 internal enum CheckpointErrorCode
 {
     InvalidRequest,
+    RecoveryProofRejected,
+    RoomAlreadyActive,
+    HostMustResume,
     InvalidEnvelope,
     InvalidPayload,
     PayloadTooLarge,
@@ -90,6 +93,9 @@ internal enum CheckpointErrorCode
 internal static class CheckpointErrorCodes
 {
     public const string InvalidRequest = "checkpoint_invalid_request";
+    public const string RecoveryProofRejected = "checkpoint_recovery_proof_rejected";
+    public const string RoomAlreadyActive = "checkpoint_room_already_active";
+    public const string HostMustResume = "checkpoint_host_must_resume";
     public const string InvalidEnvelope = "checkpoint_invalid_envelope";
     public const string InvalidPayload = "checkpoint_invalid_payload";
     public const string PayloadTooLarge = "checkpoint_payload_too_large";
@@ -107,6 +113,9 @@ internal static class CheckpointErrorCodes
     public static IReadOnlySet<string> All { get; } = new[]
     {
         InvalidRequest,
+        RecoveryProofRejected,
+        RoomAlreadyActive,
+        HostMustResume,
         InvalidEnvelope,
         InvalidPayload,
         PayloadTooLarge,
@@ -125,6 +134,9 @@ internal static class CheckpointErrorCodes
     public static string ToWireCode(CheckpointErrorCode code) => code switch
     {
         CheckpointErrorCode.InvalidRequest => InvalidRequest,
+        CheckpointErrorCode.RecoveryProofRejected => RecoveryProofRejected,
+        CheckpointErrorCode.RoomAlreadyActive => RoomAlreadyActive,
+        CheckpointErrorCode.HostMustResume => HostMustResume,
         CheckpointErrorCode.InvalidEnvelope => InvalidEnvelope,
         CheckpointErrorCode.InvalidPayload => InvalidPayload,
         CheckpointErrorCode.PayloadTooLarge => PayloadTooLarge,
@@ -144,6 +156,9 @@ internal static class CheckpointErrorCodes
     public static string GetSafeMessage(CheckpointErrorCode code) => code switch
     {
         CheckpointErrorCode.InvalidRequest => "Persistence request parameters are invalid.",
+        CheckpointErrorCode.RecoveryProofRejected => "The member recovery proof was rejected.",
+        CheckpointErrorCode.RoomAlreadyActive => "The room or member session is already active.",
+        CheckpointErrorCode.HostMustResume => "The host must reopen the campaign first.",
         CheckpointErrorCode.InvalidEnvelope => "Checkpoint envelope failed structural or invariant validation.",
         CheckpointErrorCode.InvalidPayload => "Checkpoint payload failed strict bounded decoding.",
         CheckpointErrorCode.PayloadTooLarge => "Checkpoint payload exceeds the maximum allowed UTF-8 byte limit.",

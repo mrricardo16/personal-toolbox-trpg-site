@@ -57,6 +57,26 @@ internal sealed class RoomScenarioCatalog
         return result;
     }
 
+    internal bool TryRestorePinned(Guid roomId, ScenarioPackage package)
+    {
+        lock (sync)
+        {
+            if (catalogs.ContainsKey(roomId) || catalogs.Count >= MaxRoomCatalogs)
+            {
+                return false;
+            }
+
+            var catalog = CreateCatalog();
+            if (!catalog.Register(package).IsSuccess || !catalog.PinToRoom(roomId, package.Ref).IsSuccess)
+            {
+                return false;
+            }
+
+            catalogs.Add(roomId, catalog);
+            return true;
+        }
+    }
+
     internal ScenarioPackage? GetPinned(Guid roomId)
     {
         lock (sync)

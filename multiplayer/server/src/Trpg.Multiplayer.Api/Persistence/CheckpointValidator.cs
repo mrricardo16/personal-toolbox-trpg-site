@@ -182,6 +182,7 @@ internal static class CheckpointValidator
             if (player is null
                 || player.PlayerId == Guid.Empty
                 || !memberIds.Add(player.PlayerId)
+                || (player.RecoveryVerifier is not null && !IsLowercaseHexSha256(player.RecoveryVerifier))
                 || !IsBoundedNonWhitespace(player.Nickname, CheckpointProtocol.MaxNameLength))
             {
                 return CheckpointErrorCode.InvalidEnvelope;

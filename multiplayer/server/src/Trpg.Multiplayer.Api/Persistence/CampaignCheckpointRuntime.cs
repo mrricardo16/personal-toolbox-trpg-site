@@ -13,13 +13,18 @@ internal sealed class CampaignCheckpointRuntime(
     RoomCharacterSheetStore sheets,
     RoomScenarioCatalog scenarios,
     AiNarrativeRuntimeOrchestrator narrative,
-    CombatStartOperationStore combatStarts)
+    CombatStartOperationStore combatStarts,
+    MemberRecoveryProofs recoveryProofs)
 {
     private readonly ConcurrentDictionary<Guid, CheckpointSummary> summaries = new();
 
     internal CheckpointSummary? GetSummaryUnderGate(Guid roomId) => summaries.GetValueOrDefault(roomId);
 
     internal void RemoveRoom(Guid roomId) => summaries.TryRemove(roomId, out _);
+
+    internal void UpdateAfterResume(CheckpointEnvelope envelope) => summaries[envelope.RoomId] = new(
+        envelope.CampaignId, envelope.CheckpointRevision, envelope.GameRevision, envelope.RoomRevision,
+        envelope.CreatedAtUtc, envelope.UpdatedAtUtc);
 
     internal async Task<CheckpointOperationResult<CheckpointSummary>> SaveUnderGateAsync(
         RoomSession room, ICampaignCheckpointRepository repository, long expectedRevision, CancellationToken cancellationToken)
@@ -48,6 +53,17 @@ internal sealed class CampaignCheckpointRuntime(
             return CheckpointOperationResult<CheckpointSummary>.Failure(CheckpointErrorCode.UnsupportedRuntimeState);
         }
 
+        var verifiers = new Dictionary<Guid, string>();
+        foreach (var player in room.Players)
+        {
+            if (recoveryProofs.Get(room.RoomId, player.PlayerId) is not { } verifier)
+            {
+                return CheckpointOperationResult<CheckpointSummary>.Failure(CheckpointErrorCode.UnsupportedRuntimeState);
+            }
+
+            verifiers.Add(player.PlayerId, verifier);
+        }
+
         var (history, pendingAi, pendingDeclarations) = narrative.CaptureForCheckpointUnderGate(room.RoomId);
         var sheetSection = CaptureSheets(room, game);
         if (sheetSection is null)
@@ -67,7 +83,7 @@ internal sealed class CampaignCheckpointRuntime(
             campaignId, expectedRevision + 1, createdAt, now, room, game, history,
             pinned is null ? null : new CheckpointScenarioRef(pinned.ScenarioId, pinned.Version, pinned.ContentSha256),
             sheetSection, hasInFlightAiOperation: pendingAi, hasPendingNarrativeDeclarations: pendingDeclarations,
-            omitProviderConfiguration: true));
+            omitProviderConfiguration: true, recoveryVerifiers: verifiers));
         if (!envelope.IsSuccess)
         {
             return CheckpointOperationResult<CheckpointSummary>.Failure(envelope.Error!.Value);

@@ -20,6 +20,7 @@ import type {
   RoomAiConfiguration,
   RoomSnapshot,
   ResolveCheckRequest,
+  ResumeCampaignRequest,
   SearchInvestigationRequest,
   SetReadyRequest,
   StartCombatRequest,
@@ -47,6 +48,14 @@ export class RoomsApi {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
+    });
+  }
+
+  resume({ campaignId, recoveryProof }: ResumeCampaignRequest): Promise<RoomJoinedResponse> {
+    return this.client.request(`/api/campaigns/${encodeURIComponent(campaignId)}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recoveryProof }),
     });
   }
 

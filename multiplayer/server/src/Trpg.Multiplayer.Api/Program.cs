@@ -58,10 +58,13 @@ builder.Services.AddSingleton<IAiNarrativeRuntimeOrchestrator>(services =>
 
 builder.Services.AddSingleton<Coc7RollTicketService>();
 builder.Services.AddSingleton<ICoc7RollTicketService>(services => services.GetRequiredService<Coc7RollTicketService>());
-builder.Services.AddSingleton<ICoc7CharacterCreationService, Coc7CharacterCreationService>();
+builder.Services.AddSingleton<Coc7CharacterCreationService>();
+builder.Services.AddSingleton<ICoc7CharacterCreationService>(services => services.GetRequiredService<Coc7CharacterCreationService>());
 builder.Services.AddSingleton<RoomCharacterSheetStore>();
 builder.Services.AddSingleton<RoomScenarioCatalog>();
+builder.Services.AddSingleton<MemberRecoveryProofs>();
 builder.Services.AddSingleton<CampaignCheckpointRuntime>();
+builder.Services.AddSingleton<CampaignResumeRuntime>();
 if (builder.Configuration["CampaignPersistence:DatabasePath"] is { } checkpointPath)
 {
     builder.Services.AddSingleton(new CampaignPersistenceOptions(checkpointPath));
