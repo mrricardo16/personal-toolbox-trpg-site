@@ -72,4 +72,55 @@ describe('HostCheckpointPanel', () => {
     expect(wrapper.find('[data-testid="checkpoint-save"]').exists()).toBe(false);
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
+
+  it('copies the shared campaign id and handles clipboard failure safely', async () => {
+    const campaignId = '15431224-9c8e-47a2-9ebb-447e4412fd08';
+    const { wrapper } = setup({
+      enabled: true,
+      checkpoint: { campaignId, checkpointRevision: 2, gameRevision: 5 },
+    });
+    await flushPromises();
+
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    expect(wrapper.get('[data-testid="checkpoint-campaign-id"]').text()).toBe(campaignId);
+    await wrapper.get('[data-testid="checkpoint-copy-campaign-id"]').trigger('click');
+    await flushPromises();
+    expect(writeText).toHaveBeenCalledWith(campaignId);
+    expect(wrapper.get('[role="status"]').text()).toContain('已复制战役编号');
+
+    await wrapper.get('[data-testid="checkpoint-copy-campaign-id"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toContain('手动复制');
+  });
+
+  it('maps unavailable checkpoint storage to specific actionable Chinese errors on save and refresh', async () => {
+    const { fetcher, wrapper } = setup({
+      enabled: true,
+      checkpoint: { campaignId: '15431224-9c8e-47a2-9ebb-447e4412fd08', checkpointRevision: 1, gameRevision: 4 },
+    });
+    fetcher.mockResolvedValueOnce(Response.json(
+      { code: 'checkpoint_storage_unavailable', detail: 'disk io error' },
+      { status: 503 },
+    ));
+    fetcher.mockResolvedValueOnce(Response.json(
+      { code: 'checkpoint_storage_unavailable', detail: 'disk io error' },
+      { status: 503 },
+    ));
+    await flushPromises();
+
+    await wrapper.get('[data-testid="checkpoint-save"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toContain('服务器存档存储当前不可用');
+    expect(wrapper.text()).not.toContain('disk io error');
+    expect(wrapper.find('[data-testid="checkpoint-save"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="checkpoint-refresh"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toContain('服务器存档存储当前不可用');
+  });
 });

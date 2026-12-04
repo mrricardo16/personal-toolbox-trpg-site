@@ -2,9 +2,11 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import HomeView from './components/HomeView.vue';
 import LobbyView from './components/LobbyView.vue';
+import RecoveryProofCard from './components/RecoveryProofCard.vue';
 import type { CheckResolvedEvent, GameSnapshot, ResumeCampaignRequest, RoomJoinedResponse, RoomSnapshot } from './contracts/rooms';
 import { ApiRequestError, isTerminalSessionError, safeApiMessage } from './api/client';
 import { RoomsApi } from './api/rooms';
+import { formatResumeError } from './recovery/recovery';
 import {
   clearPlayerSession,
   restorePlayerSession,
@@ -23,14 +25,21 @@ const busy = ref(false);
 const errorMessage = ref('');
 const recoveryMessage = ref('');
 const recoveryProof = ref('');
-const showRecoveryProof = ref(false);
+const sessionResumed = ref(false);
 const connectionStatus = ref<RoomConnectionStatus>('disconnected');
 const narrativeRefreshKey = ref(0);
 let roomConnection: RoomConnection | null = null;
 
+class ResumeMessage extends Error {}
+
 async function runRequest(action: () => Promise<void>): Promise<void> {
+  if (busy.value) {
+    return;
+  }
+
   busy.value = true;
   errorMessage.value = '';
+  recoveryMessage.value = '';
   try {
     await action();
   } catch (error) {
@@ -45,7 +54,7 @@ async function createRoom(request: { nickname: string; maxPlayers: number }): Pr
     gameSnapshot.value = null;
     narrativeRefreshKey.value = 0;
     const response = await roomsApi.create(request);
-    await enterRoom(response);
+    await enterRoom(response, false);
   });
 }
 
@@ -54,56 +63,66 @@ async function joinRoom(request: { inviteCode: string; nickname: string }): Prom
     gameSnapshot.value = null;
     narrativeRefreshKey.value = 0;
     const response = await roomsApi.join(request);
-    await enterRoom(response);
+    await enterRoom(response, false);
   });
 }
 
 async function resumeCampaign(request: ResumeCampaignRequest): Promise<void> {
   await runRequest(async () => {
+    let response: RoomJoinedResponse;
     try {
-      const response = await roomsApi.resume(request);
-      gameSnapshot.value = null;
-      narrativeRefreshKey.value = 0;
-      await enterRoom(response, true);
+      response = await roomsApi.resume(request);
     } catch (error) {
-      if (error instanceof ApiRequestError) {
-        switch (error.serverCode) {
-          case 'checkpoint_recovery_proof_rejected': throw new ResumeMessage('恢复凭证无效或已使用，请核对战役编号和凭证。');
-          case 'checkpoint_host_must_resume': throw new ResumeMessage('请等房主恢复战役后再试。');
-          case 'checkpoint_room_already_active': throw new ResumeMessage('房间或该成员会话已在运行。');
-          case 'checkpoint_stale_revision': throw new ResumeMessage('存档版本已变化，请重新提交恢复。');
-          case 'checkpoint_data_corrupted': throw new ResumeMessage('存档完整性校验失败，无法恢复。');
-          case 'checkpoint_unsupported_combat_state':
-          case 'checkpoint_unsupported_runtime_state': throw new ResumeMessage('当前存档包含暂不支持恢复的状态。');
-        }
-      }
-      throw error;
+      throw new ResumeMessage(formatResumeError(error));
     }
+
+    gameSnapshot.value = null;
+    narrativeRefreshKey.value = 0;
+    await enterRoom(response, true);
   });
 }
 
-class ResumeMessage extends Error {}
-
 async function enterRoom(response: RoomJoinedResponse, resumed = false): Promise<void> {
-  const nextSession = {
+  const nextSession: PlayerSession = {
     roomId: response.room.roomId,
     playerId: response.playerId,
     playerSessionToken: response.playerSessionToken,
   };
   recoveryProof.value = response.recoveryProof ?? '';
-  showRecoveryProof.value = false;
-  if (!savePlayerSession(nextSession)) {
-    recoveryMessage.value = '当前标签页可以继续使用，但浏览器存储不可用。';
+  sessionResumed.value = resumed;
+
+  const storageSaved = savePlayerSession(nextSession);
+  if (!storageSaved) {
+    recoveryMessage.value = resumed
+      ? '战役已恢复，当前标签页可继续使用，但浏览器会话存储不可用（刷新后需重新恢复）。'
+      : '当前标签页可以继续使用，但浏览器存储不可用。';
+  } else if (resumed) {
+    recoveryMessage.value = response.room.hostPlayerId === response.playerId
+      ? '战役已以房主身份恢复并建立新会话，原成员现在可使用各自的个人恢复凭证加入。'
+      : '已重新加入恢复后的战役并建立新会话。';
+  } else {
+    recoveryMessage.value = '';
   }
+
   session.value = nextSession;
   room.value = response.room;
+
   if (resumed) {
-    await restoreGameSnapshot(nextSession);
+    try {
+      await restoreGameSnapshot(nextSession);
+    } catch (error) {
+      errorMessage.value = `房间已恢复，但读取游戏状态失败（${safeApiMessage(error)}），正在通过实时连接同步。`;
+    }
   }
+
   await startRealtime(nextSession);
 }
 
 async function restoreRoom(): Promise<void> {
+  if (busy.value) {
+    return;
+  }
+
   const stored = restorePlayerSession();
   if (!stored) {
     return;
@@ -112,21 +131,24 @@ async function restoreRoom(): Promise<void> {
   session.value = stored;
   gameSnapshot.value = null;
   narrativeRefreshKey.value = 0;
+  recoveryProof.value = '';
+  sessionResumed.value = false;
   busy.value = true;
   errorMessage.value = '';
+  recoveryMessage.value = '';
   try {
     room.value = await roomsApi.getSnapshot(stored.roomId, stored.playerSessionToken);
     await restoreGameSnapshot(stored);
     recoveryMessage.value = '已恢复当前标签页的会话。';
     await startRealtime(stored);
   } catch (error) {
-    errorMessage.value = safeApiMessage(error);
     if (isTerminalSessionError(error)) {
       clearPlayerSession();
       session.value = null;
-      recoveryMessage.value = '保存的会话已失效。';
+      room.value = null;
+      errorMessage.value = '保存的会话已失效（房间可能已关闭或服务已重启）。若房主此前已保存战役存档，请在下方使用战役编号与个人恢复凭证恢复战役。';
     } else {
-      recoveryMessage.value = '已找到会话，请在服务恢复后重试。';
+      errorMessage.value = `${safeApiMessage(error)}。已保留当前标签页会话，请在服务恢复后刷新重试。`;
     }
   } finally {
     busy.value = false;
@@ -174,7 +196,9 @@ async function startRealtime(nextSession: PlayerSession): Promise<void> {
   try {
     await roomConnection.start(nextSession.playerSessionToken);
   } catch {
-    errorMessage.value = '实时连接失败，可刷新大厅重试。';
+    errorMessage.value = errorMessage.value
+      ? `${errorMessage.value} 实时连接失败，可刷新大厅重试。`
+      : '实时连接失败，可刷新大厅重试。';
   }
 }
 
@@ -187,7 +211,7 @@ async function handleRoomClosed(): Promise<void> {
   gameSnapshot.value = null;
   narrativeRefreshKey.value = 0;
   recoveryProof.value = '';
-  showRecoveryProof.value = false;
+  sessionResumed.value = false;
   recoveryMessage.value = '房间已由房主关闭。';
   errorMessage.value = '';
 }
@@ -212,26 +236,61 @@ async function leaveRoom(): Promise<void> {
     gameSnapshot.value = null;
     narrativeRefreshKey.value = 0;
     recoveryProof.value = '';
-    showRecoveryProof.value = false;
+    sessionResumed.value = false;
+    recoveryMessage.value = '';
   });
 }
 
+function clearRecoveryProof(): void {
+  recoveryProof.value = '';
+}
+
 onMounted(() => { void restoreRoom(); });
-onBeforeUnmount(() => { void roomConnection?.stop(); });
+onBeforeUnmount(() => {
+  recoveryProof.value = '';
+  sessionResumed.value = false;
+  void roomConnection?.stop();
+});
 </script>
 
 <template>
   <div class="app-frame">
     <div class="topline"><span>TRPG AI 主持人助手</span><span>多人跑团 / AI 守秘人</span></div>
-    <HomeView v-if="!room" :busy="busy" :error-message="errorMessage || recoveryMessage" @create="createRoom" @join="joinRoom" @resume="resumeCampaign" />
-    <section v-if="room && recoveryProof" class="card game-card">
-      <h2>个人恢复凭证</h2>
-      <p class="muted-copy">请在离开页面前自行保存。凭证仅供本人使用，每次恢复成功后会更换。</p>
-      <button class="quiet-button" type="button" @click="showRecoveryProof = !showRecoveryProof">
-        {{ showRecoveryProof ? '隐藏凭证' : '显示凭证' }}
-      </button>
-      <input v-if="showRecoveryProof" :value="recoveryProof" readonly aria-label="个人恢复凭证" spellcheck="false" />
-    </section>
-    <LobbyView v-if="room" :room="room" :game-snapshot="gameSnapshot" :current-player-id="session!.playerId" :busy="busy" :error-message="errorMessage" :connection-status="connectionStatus" :narrative-refresh-key="narrativeRefreshKey" :api="roomsApi" :token="session!.playerSessionToken" @ready="toggleReady" @leave="leaveRoom" @snapshot="room = $event" @game-snapshot="acceptGameSnapshot" />
+    <HomeView
+      v-if="!room"
+      :busy="busy"
+      :error-message="errorMessage"
+      :status-message="recoveryMessage"
+      @create="createRoom"
+      @join="joinRoom"
+      @resume="resumeCampaign"
+    />
+    <div v-if="room && recoveryMessage" class="lobby-banner-wrap">
+      <p class="status-banner app-status-banner" role="status" data-testid="session-status-banner">{{ recoveryMessage }}</p>
+    </div>
+    <div v-if="room && recoveryProof" class="lobby-banner-wrap">
+      <RecoveryProofCard
+        :recovery-proof="recoveryProof"
+        :is-host="room.hostPlayerId === session!.playerId"
+        :resumed="sessionResumed"
+        @clear="clearRecoveryProof"
+      />
+    </div>
+    <LobbyView
+      v-if="room"
+      :room="room"
+      :game-snapshot="gameSnapshot"
+      :current-player-id="session!.playerId"
+      :busy="busy"
+      :error-message="errorMessage"
+      :connection-status="connectionStatus"
+      :narrative-refresh-key="narrativeRefreshKey"
+      :api="roomsApi"
+      :token="session!.playerSessionToken"
+      @ready="toggleReady"
+      @leave="leaveRoom"
+      @snapshot="room = $event"
+      @game-snapshot="acceptGameSnapshot"
+    />
   </div>
 </template>
