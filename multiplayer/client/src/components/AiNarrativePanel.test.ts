@@ -187,4 +187,111 @@ describe('AiNarrativePanel', () => {
     expect(componentSource).not.toContain('../api/');
     expect(componentSource).toContain('white-space: pre-wrap');
   });
+
+  it('renders readable timeline metadata, speaker/public badges, latest highlight, and bounded archive notice', () => {
+    const firstWindowWrapper = mount(AiNarrativePanel, {
+      props: {
+        snapshot: {
+          roomId: 'room-1',
+          sequence: 2,
+          entries: [
+            {
+              sequence: 1,
+              requestId: '550e8400-e29b-41d4-a716-446655440101',
+              baseRevision: 4,
+              narrative: '雾气沿着栈桥蔓延。',
+            },
+            {
+              sequence: 2,
+              requestId: '550e8400-e29b-41d4-a716-446655440102',
+              baseRevision: 5,
+              narrative: '仓库门后传来低沉的敲击声。',
+            },
+          ],
+        },
+      },
+    });
+
+    expect(firstWindowWrapper.get('[data-testid="ai-narrative-public-badge"]').text()).toContain('全员可见');
+    expect(firstWindowWrapper.get('[data-testid="ai-narrative-timeline-summary"]').text()).toContain('共 2 条公开叙事');
+    expect(firstWindowWrapper.find('[data-testid="ai-narrative-archive-note"]').exists()).toBe(false);
+
+    const speakers = firstWindowWrapper.findAll('[data-testid="ai-narrative-entry-speaker"]');
+    expect(speakers).toHaveLength(2);
+    expect(speakers[0].text()).toBe('AI 守秘人');
+    expect(speakers[1].text()).toBe('AI 守秘人');
+
+    const latestBadges = firstWindowWrapper.findAll('[data-testid="ai-narrative-entry-latest"]');
+    expect(latestBadges).toHaveLength(1);
+    expect(latestBadges[0].text()).toBe('最新');
+    expect(firstWindowWrapper.get('[data-testid="ai-narrative-entry-1"]').classes()).not.toContain('narrative-entry--latest');
+    expect(firstWindowWrapper.get('[data-testid="ai-narrative-entry-2"]').classes()).toContain('narrative-entry--latest');
+
+    const archivedWindowWrapper = mount(AiNarrativePanel, {
+      props: {
+        snapshot: {
+          roomId: 'room-1',
+          sequence: 40,
+          entries: [
+            {
+              sequence: 39,
+              requestId: '550e8400-e29b-41d4-a716-446655440139',
+              baseRevision: 18,
+              narrative: '钟楼指针逼近午夜。',
+            },
+            {
+              sequence: 40,
+              requestId: '550e8400-e29b-41d4-a716-446655440140',
+              baseRevision: 19,
+              narrative: '潮水彻底吞没了石阶。',
+            },
+          ],
+        },
+      },
+    });
+
+    expect(archivedWindowWrapper.get('[data-testid="ai-narrative-archive-note"]').text()).toContain('归档');
+    expect(archivedWindowWrapper.get('[data-testid="ai-narrative-entry-40"]').classes()).toContain('narrative-entry--latest');
+  });
+
+  it('shows non-streaming pending explanation and role-aligned retry guidance without adding interactive controls', () => {
+    const pendingWrapper = mount(AiNarrativePanel, {
+      props: { snapshot: null, busy: true },
+    });
+    expect(pendingWrapper.get('[data-testid="ai-narrative-pending-note"]').text()).toContain('一次性展示完整公开叙事');
+    expect(pendingWrapper.findAll('input, textarea, form, button')).toHaveLength(0);
+
+    const hostUnavailable = mount(AiNarrativePanel, {
+      props: { snapshot: null, status: 'unavailable', isHost: true },
+    });
+    expect(hostUnavailable.get('[data-testid="ai-narrative-status"]').text()).toBe('AI 守秘人叙事暂不可用。');
+    expect(hostUnavailable.get('[data-testid="ai-narrative-status-guidance"]').text()).toContain('房主 AI 模型配置');
+
+    const memberUnavailable = mount(AiNarrativePanel, {
+      props: { snapshot: null, status: 'unavailable', isHost: false },
+    });
+    expect(memberUnavailable.get('[data-testid="ai-narrative-status-guidance"]').text()).toContain('等待房主');
+
+    const hostFailed = mount(AiNarrativePanel, {
+      props: { snapshot: null, status: 'failed', isHost: true },
+    });
+    expect(hostFailed.get('[data-testid="ai-narrative-status-guidance"]').text()).toContain('不会自动重试');
+    expect(hostFailed.get('[data-testid="ai-narrative-status-guidance"]').text()).toContain('生成守秘人叙事');
+
+    const memberRejected = mount(AiNarrativePanel, {
+      props: { snapshot: null, status: 'rejected', isHost: false },
+    });
+    expect(memberRejected.get('[data-testid="ai-narrative-status-guidance"]').text()).toContain('等待房主');
+
+    const staleWrapper = mount(AiNarrativePanel, {
+      props: { snapshot: null, status: 'stale', isHost: false },
+    });
+    expect(staleWrapper.get('[data-testid="ai-narrative-status-guidance"]').text()).toContain('不会自动重放');
+
+    const unknownStatus = mount(AiNarrativePanel, {
+      props: { snapshot: null, status: 'raw_secret_code' as unknown as AiNarrativeSafeStatus, isHost: true },
+    });
+    expect(unknownStatus.find('[data-testid="ai-narrative-status-guidance"]').exists()).toBe(false);
+    expect(unknownStatus.text()).not.toContain('raw_secret_code');
+  });
 });
