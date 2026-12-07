@@ -758,4 +758,243 @@ describe('LobbyView Phase 3H narrative integration', () => {
     expect(lobbySource).not.toContain('setTimeout');
     expect(lobbySource).not.toContain('setInterval');
   });
+
+  it('keeps an explicit public/private boundary and never leaks private clues or owner health into the narrative workspace', async () => {
+    const api = makeNarrativeApi({
+      getNarrative: vi.fn().mockResolvedValue(makeNarrativeView({
+        history: {
+          roomId: 'room-1',
+          sequence: 1,
+          entries: [makeEntry(1, { narrative: '海风吹动了仓库铁门。' })],
+        },
+        batch: { state: 'idle', canSubmit: true, canGenerate: false },
+      })),
+    });
+
+    const wrapper = mount(LobbyView, {
+      props: {
+        room: makeRoom(),
+        gameSnapshot: makeGameSnapshot({
+          investigation: {
+            sceneId: 'warehouse',
+            sceneLabel: '老码头仓储室',
+            availableActions: [],
+            lastAttempt: null,
+            discoveredClues: [
+              {
+                clueId: 'clue-secret-1',
+                title: '密文账本',
+                text: '仅本人可见的私密账本内容',
+                sourceCheckId: 'check-1',
+              },
+            ],
+          },
+        }),
+        currentPlayerId: 'member',
+        busy: false,
+        errorMessage: '',
+        connectionStatus: 'connected',
+        api,
+        token: 'member-token',
+      },
+    });
+    await flushPromises();
+
+    const workspace = wrapper.get('[data-testid="narrative-workspace"]');
+    const boundaryBanner = wrapper.get('[data-testid="narrative-boundary-banner"]');
+    expect(boundaryBanner.text()).toContain('全员可见的公开叙事');
+    expect(boundaryBanner.text()).toContain('仅你可见的私密信息');
+    expect(boundaryBanner.text()).toContain('不会自动发送');
+    expect(wrapper.get('[data-testid="narrative-context-scene"]').text()).toContain('老码头仓储室');
+    expect(wrapper.get('[data-testid="narrative-context-actor"]').text()).toContain('Member Investigator');
+
+    // Private clues and HP details appear in the investigation/character sections, never inside narrative workspace.
+    expect(wrapper.get('[data-testid="investigation-clue-clue-secret-1"]').text()).toContain('密文账本');
+    expect(workspace.text()).not.toContain('密文账本');
+    expect(workspace.text()).not.toContain('仅本人可见的私密账本内容');
+    expect(workspace.text()).not.toContain('11 / 12');
+    wrapper.unmount();
+  });
+
+  it('supports accessible keyboard submission (Ctrl+Enter), guards IME composition, and explains disabled/host-authority states for members', async () => {
+    const afterDeclareView = makeNarrativeView({
+      batch: {
+        state: 'collecting',
+        baseRevision: 3,
+        declarationCount: 1,
+        hasSubmitted: true,
+        canSubmit: false,
+        canGenerate: false,
+      },
+    });
+    const api = makeNarrativeApi({
+      getNarrative: vi.fn().mockResolvedValue(makeNarrativeView({
+        batch: { state: 'idle', canSubmit: true, canGenerate: false },
+      })),
+      declareNarrativeAction: vi.fn().mockResolvedValue(afterDeclareView),
+    });
+
+    const wrapper = mount(LobbyView, {
+      props: {
+        room: makeRoom(),
+        gameSnapshot: makeGameSnapshot(),
+        currentPlayerId: 'member',
+        busy: false,
+        errorMessage: '',
+        connectionStatus: 'connected',
+        api,
+        token: 'member-token',
+      },
+    });
+    await flushPromises();
+
+    const input = wrapper.get('[data-testid="narrative-action-input"]');
+    const describedByIds = (input.attributes('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
+    expect(describedByIds.length).toBeGreaterThanOrEqual(2);
+    for (const id of describedByIds) {
+      expect(wrapper.find(`[id="${id}"]`).exists()).toBe(true);
+    }
+    expect(input.attributes('aria-invalid')).toBe('false');
+
+    // Over-limit marks textarea aria-invalid="true" and links limit error.
+    await input.setValue('查'.repeat(342));
+    expect(input.attributes('aria-invalid')).toBe('true');
+    await input.trigger('keydown', { key: 'Enter', ctrlKey: true });
+    expect(api.declareNarrativeAction).not.toHaveBeenCalled();
+
+    // Valid text: plain Enter and IME composing Ctrl+Enter do not submit.
+    await input.setValue('我举起提灯照亮栈桥下的木箱。');
+    expect(input.attributes('aria-invalid')).toBe('false');
+    await input.trigger('keydown', { key: 'Enter' });
+    await input.trigger('keydown', { key: 'Enter', ctrlKey: true, isComposing: true });
+    expect(api.declareNarrativeAction).not.toHaveBeenCalled();
+
+    // Ctrl+Enter submits once with exact payload.
+    await input.trigger('keydown', { key: 'Enter', ctrlKey: true });
+    await flushPromises();
+    expect(api.declareNarrativeAction).toHaveBeenCalledTimes(1);
+    expect(api.declareNarrativeAction).toHaveBeenCalledWith('room-1', 'member-token', {
+      expectedGameRevision: 3,
+      characterId: 'member-char',
+      actionText: '我举起提灯照亮栈桥下的木箱。',
+    });
+
+    // After submission, member gets clear non-host disabled and authority guidance without any generate button.
+    expect(wrapper.get('[data-testid="narrative-submit-hint"]').text()).toContain('本轮不可重复提交');
+    expect(wrapper.get('[data-testid="narrative-host-authority-note"]').text()).toContain('仅房主可发起');
+    expect(wrapper.find('[data-testid="narrative-generate-button"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('recovers via explicit manual sync button after read failure and aligns retry guidance with server authority', async () => {
+    const recoveredView = makeNarrativeView({
+      history: {
+        roomId: 'room-1',
+        sequence: 1,
+        entries: [makeEntry(1, { narrative: '同步恢复后的守秘人公开叙事。' })],
+      },
+      batch: {
+        state: 'collecting',
+        baseRevision: 3,
+        declarationCount: 1,
+        hasSubmitted: true,
+        canSubmit: false,
+        canGenerate: true,
+      },
+    });
+    const api = makeNarrativeApi({
+      getNarrative: vi.fn()
+        .mockRejectedValueOnce(new ApiRequestError(0, 'Network error'))
+        .mockResolvedValueOnce(recoveredView)
+        .mockResolvedValueOnce(recoveredView),
+      generateNarrative: vi.fn().mockRejectedValueOnce(
+        new ApiRequestError(500, 'Server unavailable', 'narrative_failed'),
+      ),
+    });
+
+    const wrapper = mount(LobbyView, {
+      props: {
+        room: makeRoom({
+          aiConfiguration: {
+            provider: 'deepseek',
+            endpoint: 'https://api.deepseek.com/v1/chat/completions',
+            model: 'deepseek-chat',
+            credentialPresent: true,
+          },
+        }),
+        gameSnapshot: makeGameSnapshot(),
+        currentPlayerId: 'host',
+        busy: false,
+        errorMessage: '',
+        connectionStatus: 'connected',
+        api,
+        token: 'host-token',
+      },
+    });
+    await flushPromises();
+
+    // Initial read failure shows safe message + manual sync guidance without auto-retry.
+    expect(api.getNarrative).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('[data-testid="narrative-error"]').text()).toBe('网络连接失败');
+    expect(wrapper.get('[data-testid="narrative-retry-guidance"]').text()).toContain('同步状态');
+
+    // Explicit manual sync recovers narrative view and clears the read error.
+    await wrapper.get('[data-testid="narrative-refresh-button"]').trigger('click');
+    await flushPromises();
+    expect(api.getNarrative).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('[data-testid="narrative-error"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="ai-narrative-entry-text"]').text()).toBe('同步恢复后的守秘人公开叙事。');
+
+    // Host generation failure shows host-actionable retry guidance in AiNarrativePanel without auto-retrying.
+    await wrapper.get('[data-testid="narrative-generate-button"]').trigger('click');
+    await flushPromises();
+    expect(api.generateNarrative).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('[data-testid="ai-narrative-status"]').text()).toBe('叙事未能完成，请稍后重试。');
+    expect(wrapper.get('[data-testid="ai-narrative-status-guidance"]').text()).toContain('生成守秘人叙事');
+    wrapper.unmount();
+  });
+
+  it('shows generating hints for non-host members when batch state is generating and maps member retry guidance on 409 already_submitted', async () => {
+    const api = makeNarrativeApi({
+      getNarrative: vi.fn()
+        .mockResolvedValueOnce(makeNarrativeView({
+          batch: { state: 'generating', baseRevision: 3, declarationCount: 2, hasSubmitted: true, canSubmit: false, canGenerate: false },
+        }))
+        .mockResolvedValueOnce(makeNarrativeView({
+          batch: { state: 'collecting', baseRevision: 3, declarationCount: 1, hasSubmitted: false, canSubmit: true, canGenerate: false },
+        })),
+      declareNarrativeAction: vi.fn().mockRejectedValueOnce(
+        new ApiRequestError(409, 'Room unavailable', 'narrative_already_submitted'),
+      ),
+    });
+
+    const wrapper = mount(LobbyView, {
+      props: {
+        room: makeRoom(),
+        gameSnapshot: makeGameSnapshot(),
+        currentPlayerId: 'member',
+        busy: false,
+        errorMessage: '',
+        connectionStatus: 'connected',
+        api,
+        token: 'member-token',
+        narrativeRefreshKey: 0,
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="ai-narrative-pending"]').text()).toContain('守秘人正在生成叙事');
+    expect(wrapper.get('[data-testid="narrative-generating-hint"]').text()).toContain('房主已发起');
+    expect(wrapper.get('[data-testid="narrative-action-input"]').attributes('disabled')).toBeDefined();
+
+    await wrapper.setProps({ narrativeRefreshKey: 1 });
+    await flushPromises();
+    await wrapper.get('[data-testid="narrative-action-input"]').setValue('检查门锁是否有撬痕。');
+    await wrapper.get('[data-testid="narrative-declare-form"]').trigger('submit');
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="narrative-error"]').text()).toBe('你的角色已提交本轮行动。');
+    expect(wrapper.get('[data-testid="narrative-retry-guidance"]').text()).toContain('等待房主');
+    wrapper.unmount();
+  });
 });

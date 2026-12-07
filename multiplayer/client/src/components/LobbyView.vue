@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { displayLabel } from '../i18n/zhCN';
-import { computed, onBeforeUnmount, ref, toRefs, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, toRefs, useId, watch } from 'vue';
 import {
   MAX_NARRATIVE_ACTION_BYTES,
   type AiNarrativeSafeStatus,
@@ -356,10 +356,30 @@ function respondToCombat(props: { room: RoomSnapshot; api: RoomsApi; token: stri
   return submitCombatIntent(props, () => props.api.respondToCombat(props.room.roomId, props.token, { expectedGameRevision: snapshot.revision, exchangeId, response }));
 }
 
+type NarrativeErrorKind =
+  | 'invalid_intent'
+  | 'stale_revision'
+  | 'not_eligible'
+  | 'already_submitted'
+  | 'busy'
+  | 'uncertain_declare'
+  | 'uncertain_generate'
+  | 'read_failed'
+  | 'request_failed';
+
+const narrativeWorkspaceHeadingId = useId();
+const narrativePublicNoteId = useId();
+const narrativeBytesId = useId();
+const narrativeLimitErrorId = useId();
+const narrativeSubmitHintId = useId();
+
 const narrativeView = ref<NarrativeViewSnapshot | null>(null);
 const narrativeBusy = ref(false);
+const narrativeSubmitting = ref(false);
 const narrativeGenerating = ref(false);
+const narrativeRefreshing = ref(false);
 const narrativeError = ref('');
+const narrativeErrorKind = ref<NarrativeErrorKind | null>(null);
 const narrativePanelStatus = ref<AiNarrativeSafeStatus | null>(null);
 const narrativeActionText = ref('');
 
@@ -377,8 +397,23 @@ const isHost = computed(() => room.value.hostPlayerId === currentPlayerId.value)
 const ownCharacter = computed(() =>
   gameSnapshot.value?.characters.find((character) => character.ownerPlayerId === currentPlayerId.value) ?? null,
 );
+const narrativeSceneLabel = computed<string | null>(() => {
+  const scenarioTitle = gameSnapshot.value?.scenario?.currentScene.title?.trim();
+  if (scenarioTitle) {
+    return scenarioTitle;
+  }
+  const investigationScene = gameSnapshot.value?.investigation?.sceneLabel?.trim();
+  if (investigationScene) {
+    return investigationScene;
+  }
+  return null;
+});
 const narrativeActionByteCount = computed(() => measureNarrativeActionBytes(narrativeActionText.value));
 const isNarrativeActionOverLimit = computed(() => narrativeActionByteCount.value > MAX_NARRATIVE_ACTION_BYTES);
+const isNarrativeActionNearLimit = computed(() =>
+  narrativeActionByteCount.value >= Math.floor(MAX_NARRATIVE_ACTION_BYTES * 0.85)
+  && !isNarrativeActionOverLimit.value,
+);
 const isNarrativeActionTrimmedEmpty = computed(() => narrativeActionText.value.trim().length === 0);
 const isNarrativePanelBusy = computed(() =>
   narrativeGenerating.value || narrativeView.value?.batch.state === 'generating',
@@ -397,6 +432,88 @@ const canHostGenerateNarrative = computed(() =>
   && narrativeView.value.batch.canGenerate
   && !narrativeBusy.value,
 );
+const narrativeSubmitHint = computed<string | null>(() => {
+  if (!narrativeView.value || !ownCharacter.value || narrativeView.value.batch.canSubmit || isNarrativePanelBusy.value) {
+    return null;
+  }
+  if (narrativeView.value.batch.hasSubmitted) {
+    return isHost.value
+      ? '你的角色已提交本轮公开行动；本轮不可重复提交，全员就绪后可由你在下方发起生成。'
+      : '你的角色已提交本轮公开行动；本轮不可重复提交，请等待房主发起 AI 守秘人叙事生成。';
+  }
+  if (gameSnapshot.value?.combat?.active) {
+    return '当前战斗进行中，战斗结束后才能提交公开叙事行动。';
+  }
+  return '服务端当前暂未开放本轮公开行动提交，请留意房间状态或点击同步按钮查看最新状态。';
+});
+const narrativeActionDescribedBy = computed<string>(() => {
+  const ids = [narrativePublicNoteId, narrativeBytesId];
+  if (isNarrativeActionOverLimit.value) {
+    ids.push(narrativeLimitErrorId);
+  }
+  if (narrativeSubmitHint.value) {
+    ids.push(narrativeSubmitHintId);
+  }
+  return ids.join(' ');
+});
+const narrativeErrorGuidance = computed<string | null>(() => {
+  switch (narrativeErrorKind.value) {
+    case 'invalid_intent':
+      return '请确认公开行动非空且不超过 1024 个 UTF-8 字节后重新提交。';
+    case 'stale_revision':
+      return '服务端已推进到更新的游戏版本，系统已同步最新状态且不会自动重放原请求；请确认局势后重新操作。';
+    case 'not_eligible':
+      return '可能原因包括战斗进行中、角色状态受限或当前批次未开放提交；请先确认上方角色与房间状态。';
+    case 'already_submitted':
+      return isHost.value
+        ? '本轮每个角色仅可提交一次公开行动；若准备就绪，可直接点击下方「生成守秘人叙事」。'
+        : '本轮每个角色仅可提交一次公开行动，请等待房主触发 AI 守秘人生成叙事。';
+    case 'busy':
+      return '已有叙事请求正在服务端处理中，请稍候并同步最新状态后再尝试。';
+    case 'uncertain_declare':
+      return '系统已重新读取批次状态且未自动重发；若上方已显示「你的本轮行动已记录」，无需重复提交。';
+    case 'uncertain_generate':
+      return isHost.value
+        ? '系统已刷新最新叙事记录且未自动重试；若时间线未出现新条目且按钮可用，可手动再次发起生成。'
+        : '系统已刷新最新叙事记录，请查看左侧时间线或等待房主再次发起生成。';
+    case 'read_failed':
+      return '可点击「同步状态」手动重新读取叙事与批次状态，界面不会在后台自动轮询。';
+    case 'request_failed':
+      return '请求未能完成且不会自动重试，可先点击「同步状态」确认服务端最新状态后再重试。';
+    default:
+      return null;
+  }
+});
+const narrativeWorkflowSteps = computed<readonly { key: string; label: string; state: 'done' | 'active' | 'pending' }[]>(() => {
+  const view = narrativeView.value;
+  if (!view) {
+    return [
+      { key: 'declare', label: '1. 提交公开行动', state: 'pending' },
+      { key: 'generate', label: '2. 房主发起生成', state: 'pending' },
+      { key: 'result', label: '3. 守秘人公开回应', state: 'pending' },
+    ];
+  }
+  const generating = isNarrativePanelBusy.value;
+  const hasDeclarations = view.batch.declarationCount > 0;
+  const hasHistory = view.history.sequence > 0;
+  return [
+    {
+      key: 'declare',
+      label: '1. 提交公开行动',
+      state: generating || hasDeclarations ? 'done' : 'active',
+    },
+    {
+      key: 'generate',
+      label: '2. 房主发起生成',
+      state: generating ? 'done' : (view.batch.state === 'collecting' && hasDeclarations ? 'active' : 'pending'),
+    },
+    {
+      key: 'result',
+      label: '3. 守秘人公开回应',
+      state: generating ? 'active' : (hasHistory && view.batch.state === 'idle' ? 'done' : 'pending'),
+    },
+  ];
+});
 
 function narrativeBatchStateLabel(state: NarrativeBatchState): string {
   switch (state) {
@@ -434,8 +551,11 @@ function clearNarrativeState(clearDraft: boolean): void {
   narrativeRecoveredGameRevision = 0;
   narrativeView.value = null;
   narrativeBusy.value = false;
+  narrativeSubmitting.value = false;
   narrativeGenerating.value = false;
+  narrativeRefreshing.value = false;
   narrativeError.value = '';
+  narrativeErrorKind.value = null;
   narrativePanelStatus.value = null;
   if (clearDraft) {
     narrativeActionText.value = '';
@@ -470,35 +590,43 @@ function applySafeNarrativeError(
       case 'narrative_invalid_intent':
         narrativePanelStatus.value = null;
         narrativeError.value = '公开行动无效，请检查输入后重试。';
+        narrativeErrorKind.value = 'invalid_intent';
         return;
       case 'narrative_stale_revision':
       case 'stale_game_revision':
         narrativePanelStatus.value = 'stale';
         narrativeError.value = '游戏状态已变化，请确认后重试。';
+        narrativeErrorKind.value = 'stale_revision';
         return;
       case 'narrative_not_eligible':
         narrativePanelStatus.value = null;
         narrativeError.value = '当前不满足叙事行动条件。';
+        narrativeErrorKind.value = 'not_eligible';
         return;
       case 'narrative_already_submitted':
         narrativePanelStatus.value = null;
         narrativeError.value = '你的角色已提交本轮行动。';
+        narrativeErrorKind.value = 'already_submitted';
         return;
       case 'narrative_busy':
         narrativePanelStatus.value = null;
         narrativeError.value = '已有叙事请求正在进行。';
+        narrativeErrorKind.value = 'busy';
         return;
       case 'narrative_unavailable':
         narrativePanelStatus.value = 'unavailable';
         narrativeError.value = '';
+        narrativeErrorKind.value = null;
         return;
       case 'narrative_rejected':
         narrativePanelStatus.value = 'rejected';
         narrativeError.value = '';
+        narrativeErrorKind.value = null;
         return;
       case 'narrative_failed':
         narrativePanelStatus.value = 'failed';
         narrativeError.value = '';
+        narrativeErrorKind.value = null;
         return;
     }
   }
@@ -508,11 +636,13 @@ function applySafeNarrativeError(
     narrativeError.value = operation === 'generate'
       ? '无法确认叙事请求结果，已刷新叙事状态。'
       : '无法确认行动提交结果，已刷新叙事状态。';
+    narrativeErrorKind.value = operation === 'generate' ? 'uncertain_generate' : 'uncertain_declare';
     return;
   }
 
   narrativePanelStatus.value = operation === 'generate' ? 'failed' : null;
   narrativeError.value = safeApiMessage(error);
+  narrativeErrorKind.value = operation === 'read' ? 'read_failed' : 'request_failed';
 }
 
 function requestNarrativeRefresh(options?: { preserveStatus?: boolean }): Promise<boolean> {
@@ -531,6 +661,7 @@ function requestNarrativeRefresh(options?: { preserveStatus?: boolean }): Promis
   }
 
   narrativeRefreshGeneration = myGen;
+  narrativeRefreshing.value = true;
   let run: Promise<boolean> | null = null;
   run = (async (): Promise<boolean> => {
     let lastAttemptSucceeded = false;
@@ -563,6 +694,7 @@ function requestNarrativeRefresh(options?: { preserveStatus?: boolean }): Promis
             narrativePreserveStatusOnRefresh = false;
           } else {
             narrativeError.value = '';
+            narrativeErrorKind.value = null;
             narrativePanelStatus.value = null;
           }
         } catch (error) {
@@ -588,12 +720,34 @@ function requestNarrativeRefresh(options?: { preserveStatus?: boolean }): Promis
     } finally {
       if (run !== null && narrativeRefreshPromise === run) {
         narrativeRefreshPromise = null;
+        if (!narrativeUnmounted && myGen === narrativeGeneration) {
+          narrativeRefreshing.value = false;
+        }
       }
     }
   })();
 
   narrativeRefreshPromise = run;
   return run;
+}
+
+function triggerManualNarrativeRefresh(): void {
+  if (narrativeBusy.value || narrativeRefreshing.value || !isGameInitializedForRoom()) {
+    return;
+  }
+  void requestNarrativeRefresh();
+}
+
+function handleNarrativeInputKeydown(event: KeyboardEvent): void {
+  if (event.isComposing) {
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+    event.preventDefault();
+    if (canSubmitNarrativeAction.value) {
+      void submitNarrativeAction();
+    }
+  }
 }
 
 async function handleNarrativeMutationError(
@@ -645,6 +799,7 @@ async function handleNarrativeMutationError(
           return;
         }
         narrativeError.value = safeApiMessage(refreshError);
+        narrativeErrorKind.value = 'read_failed';
       }
     }
   }
@@ -665,11 +820,13 @@ async function submitNarrativeAction(): Promise<void> {
   const trimmedText = rawText.trim();
   if (!trimmedText) {
     narrativeError.value = '请先输入公开行动。';
+    narrativeErrorKind.value = 'invalid_intent';
     return;
   }
 
   if (measureNarrativeActionBytes(rawText) > MAX_NARRATIVE_ACTION_BYTES) {
     narrativeError.value = '公开行动不能超过 1024 个 UTF-8 字节。';
+    narrativeErrorKind.value = 'invalid_intent';
     return;
   }
 
@@ -683,7 +840,9 @@ async function submitNarrativeAction(): Promise<void> {
   const myGen = narrativeGeneration;
   const myOrder = ++narrativeRequestOrder;
   narrativeBusy.value = true;
+  narrativeSubmitting.value = true;
   narrativeError.value = '';
+  narrativeErrorKind.value = null;
   narrativePanelStatus.value = null;
 
   try {
@@ -700,6 +859,7 @@ async function submitNarrativeAction(): Promise<void> {
       applyAuthorizedNarrativeView(updated, targetRoomId, myOrder);
       narrativeActionText.value = '';
       narrativeError.value = '';
+      narrativeErrorKind.value = null;
       narrativePanelStatus.value = null;
     }
   } catch (error) {
@@ -710,6 +870,7 @@ async function submitNarrativeAction(): Promise<void> {
   } finally {
     if (!narrativeUnmounted && myGen === narrativeGeneration) {
       narrativeBusy.value = false;
+      narrativeSubmitting.value = false;
     }
   }
 }
@@ -736,6 +897,7 @@ async function triggerHostGenerateNarrative(): Promise<void> {
   narrativeBusy.value = true;
   narrativeGenerating.value = true;
   narrativeError.value = '';
+  narrativeErrorKind.value = null;
   narrativePanelStatus.value = null;
 
   try {
@@ -749,6 +911,7 @@ async function triggerHostGenerateNarrative(): Promise<void> {
     if (isValidNarrativeView(updated) && updated.roomId === targetRoomId) {
       applyAuthorizedNarrativeView(updated, targetRoomId, myOrder);
       narrativeError.value = '';
+      narrativeErrorKind.value = null;
       narrativePanelStatus.value = null;
     }
   } catch (error) {
@@ -1040,137 +1203,426 @@ onBeforeUnmount(() => {
     <section
       v-if="gameSnapshot && gameSnapshot.roomId === room.roomId"
       class="narrative-workspace"
+      :aria-labelledby="narrativeWorkspaceHeadingId"
       data-testid="narrative-workspace"
     >
-      <AiNarrativePanel
-        :snapshot="narrativeView?.history ?? null"
-        :busy="isNarrativePanelBusy"
-        :status="narrativePanelStatus"
-      />
-
-      <section class="card narrative-controls-card" data-testid="narrative-batch-panel">
-        <div class="section-heading">
+      <div class="card narrative-boundary-banner" data-testid="narrative-boundary-banner">
+        <div class="narrative-boundary-top">
           <div>
-            <p class="card-kicker">公开行动批次</p>
-            <h2>公开叙事行动</h2>
+            <p class="card-kicker">公开叙事工作区 · 信息边界</p>
+            <h2 :id="narrativeWorkspaceHeadingId" class="narrative-workspace-title">
+              AI 守秘人互动台
+            </h2>
           </div>
-          <span
-            v-if="narrativeView"
-            class="revision-stamp"
-            data-testid="narrative-batch-state"
-          >
-            {{ narrativeBatchStateLabel(narrativeView.batch.state) }}
-          </span>
-        </div>
-
-        <template v-if="narrativeView">
-          <div class="narrative-batch-meta">
-            <span data-testid="narrative-batch-count">
-              {{ narrativeView.batch.declarationCount }} 人已提交
+          <div class="narrative-context-chips">
+            <span class="narrative-context-chip" data-testid="narrative-context-revision">
+              游戏版本 {{ narrativeView?.gameRevision ?? gameSnapshot.revision }}
             </span>
             <span
-              v-if="narrativeView.batch.hasSubmitted"
-              class="narrative-submitted-badge"
-              data-testid="narrative-batch-submitted"
+              v-if="narrativeSceneLabel"
+              class="narrative-context-chip"
+              data-testid="narrative-context-scene"
             >
-              你的本轮行动已记录。
+              当前场景：{{ narrativeSceneLabel }}
+            </span>
+            <span class="narrative-context-chip is-actor" data-testid="narrative-context-actor">
+              {{ ownCharacter ? `行动角色：${ownCharacter.name}` : '当前身份：无调查员角色' }}
             </span>
           </div>
-
-          <form
-            v-if="ownCharacter"
-            class="narrative-form"
-            data-testid="narrative-declare-form"
-            @submit.prevent="submitNarrativeAction"
-          >
-            <label for="narrative-action-input">
-              {{ ownCharacter.name }} 的公开行动
-              <span class="label-note">公开叙事输入</span>
-            </label>
-            <p class="muted-copy narrative-public-note">
-              行动将作为公开叙事输入发送给 AI 守秘人。其他玩家可以看到提交人数和生成的叙事，但不会直接看到原始行动列表。请勿输入想要保密的线索。
-            </p>
-            <textarea
-              id="narrative-action-input"
-              v-model="narrativeActionText"
-              class="narrative-textarea"
-              data-testid="narrative-action-input"
-              rows="3"
-              :disabled="narrativeBusy || !narrativeView.batch.canSubmit"
-              placeholder="描述你的调查员准备执行的公开行动……"
-            />
-            <p
-              class="narrative-byte-counter"
-              :class="{ over: isNarrativeActionOverLimit }"
-              data-testid="narrative-action-bytes"
-            >
-              {{ narrativeActionByteCount }} / {{ MAX_NARRATIVE_ACTION_BYTES }} UTF-8 字节
-            </p>
-            <p
-              v-if="isNarrativeActionOverLimit"
-              class="error-banner"
-              role="alert"
-              data-testid="narrative-action-limit-error"
-            >
-              公开行动不能超过 1024 个 UTF-8 字节。
-            </p>
-            <button
-              class="secondary-button narrative-submit-button"
-              data-testid="narrative-declare-submit"
-              type="submit"
-              :disabled="!canSubmitNarrativeAction"
-            >
-              提交公开行动 <span>→</span>
-            </button>
-          </form>
-
-          <p
-            v-else
-            class="muted-copy narrative-no-character"
-            data-testid="narrative-no-character"
-          >
-            只有拥有调查员角色的玩家可以提交公开行动。
-          </p>
-
-          <p
-            v-if="isHost && !narrativeView.batch.canGenerate && narrativeView.batch.state !== 'generating'"
-            class="muted-copy"
-            data-testid="narrative-generate-hint"
-          >
-            <template v-if="gameSnapshot.combat?.active">战斗进行中，暂不可生成叙事。</template>
-            <template v-else-if="!room.aiConfiguration?.credentialPresent">请在上方房主 AI 配置中设置 API 密钥，以启用叙事。</template>
-            <template v-else-if="narrativeView.batch.declarationCount === 0">至少需要一名玩家提交公开行动才能生成叙事。</template>
-            <template v-else>当前无法生成叙事，请检查房间状态与 AI 配置。</template>
-          </p>
-          <button
-            v-if="isHost"
-            class="primary-button narrative-generate-button"
-            data-testid="narrative-generate-button"
-            type="button"
-            :disabled="!canHostGenerateNarrative"
-            @click="triggerHostGenerateNarrative"
-          >
-            生成守秘人叙事 <span>↗</span>
-          </button>
-        </template>
-
-        <p
-          v-if="narrativeError"
-          class="error-banner"
-          role="alert"
-          data-testid="narrative-error"
-        >
-          {{ narrativeError }}
+        </div>
+        <p class="narrative-boundary-copy">
+          本区域仅展示<strong>全员可见的公开叙事</strong>与<strong>公开行动批次</strong>；上方角色生命值、个人检定与私密线索均属于<strong>仅你可见的私密信息</strong>，不会自动发送给 AI 守秘人。
         </p>
-      </section>
+      </div>
+
+      <div class="narrative-workspace-grid">
+        <AiNarrativePanel
+          :snapshot="narrativeView?.history ?? null"
+          :busy="isNarrativePanelBusy"
+          :status="narrativePanelStatus"
+          :is-host="isHost"
+        />
+
+        <section
+          class="card narrative-controls-card"
+          :aria-busy="narrativeBusy || narrativeRefreshing ? 'true' : 'false'"
+          data-testid="narrative-batch-panel"
+        >
+          <div class="section-heading narrative-controls-heading">
+            <div>
+              <p class="card-kicker">玩家行动 · 公开批次</p>
+              <h2>公开叙事行动</h2>
+            </div>
+            <div class="narrative-controls-header-actions">
+              <span
+                v-if="narrativeView"
+                class="narrative-batch-state-pill"
+                :class="`state-${narrativeView.batch.state}`"
+                data-testid="narrative-batch-state"
+              >
+                {{ narrativeBatchStateLabel(narrativeView.batch.state) }}
+              </span>
+              <button
+                class="inline-toggle-button narrative-refresh-button"
+                data-testid="narrative-refresh-button"
+                type="button"
+                :disabled="narrativeBusy || narrativeRefreshing"
+                @click="triggerManualNarrativeRefresh"
+              >
+                {{ narrativeRefreshing ? '同步中…' : '同步状态' }}
+              </button>
+            </div>
+          </div>
+
+          <p
+            v-if="!narrativeView && narrativeRefreshing"
+            class="muted-copy narrative-loading"
+            role="status"
+            aria-live="polite"
+            data-testid="narrative-loading"
+          >
+            正在同步公开叙事与行动批次状态……
+          </p>
+
+          <template v-if="narrativeView">
+            <ol
+              class="narrative-workflow-steps"
+              aria-label="公开叙事流程阶段"
+              data-testid="narrative-workflow-steps"
+            >
+              <li
+                v-for="step in narrativeWorkflowSteps"
+                :key="step.key"
+                class="narrative-workflow-step"
+                :class="`is-${step.state}`"
+              >
+                {{ step.label }}
+              </li>
+            </ol>
+
+            <div class="narrative-batch-meta">
+              <span data-testid="narrative-batch-count">
+                {{ narrativeView.batch.declarationCount }} 人已提交
+              </span>
+              <span
+                v-if="narrativeView.batch.baseRevision > 0"
+                class="narrative-batch-revision"
+                data-testid="narrative-batch-revision"
+              >
+                批次基准版本 {{ narrativeView.batch.baseRevision }}
+              </span>
+              <span
+                v-if="narrativeView.batch.hasSubmitted"
+                class="narrative-submitted-badge"
+                data-testid="narrative-batch-submitted"
+              >
+                你的本轮行动已记录。
+              </span>
+            </div>
+
+            <div
+              v-if="ownCharacter"
+              class="narrative-actor-summary"
+              data-testid="narrative-actor-summary"
+            >
+              <span class="narrative-actor-tag">你的行动主体</span>
+              <strong>{{ ownCharacter.name }}</strong>
+              <span class="narrative-actor-state">
+                <template v-if="isNarrativePanelBusy">等待 AI 守秘人完成本轮回应</template>
+                <template v-else-if="narrativeView.batch.hasSubmitted">本轮已提交</template>
+                <template v-else-if="narrativeView.batch.canSubmit">可提交本轮公开行动</template>
+                <template v-else>当前暂不可提交</template>
+              </span>
+            </div>
+
+            <form
+              v-if="ownCharacter"
+              class="narrative-form"
+              data-testid="narrative-declare-form"
+              @submit.prevent="submitNarrativeAction"
+            >
+              <label for="narrative-action-input">
+                {{ ownCharacter.name }} 的公开行动
+                <span class="label-note">公开叙事输入</span>
+              </label>
+              <p
+                :id="narrativePublicNoteId"
+                class="narrative-public-note"
+              >
+                行动将作为公开叙事输入发送给 AI 守秘人。其他玩家可以看到提交人数和生成的叙事，但不会直接看到原始行动列表。请勿输入想要保密的线索。
+              </p>
+              <textarea
+                id="narrative-action-input"
+                v-model="narrativeActionText"
+                class="narrative-textarea"
+                data-testid="narrative-action-input"
+                rows="4"
+                :disabled="narrativeBusy || !narrativeView.batch.canSubmit"
+                :aria-describedby="narrativeActionDescribedBy"
+                :aria-invalid="isNarrativeActionOverLimit ? 'true' : 'false'"
+                placeholder="描述你的调查员准备执行的公开行动……"
+                @keydown="handleNarrativeInputKeydown"
+              />
+              <div class="narrative-input-footer">
+                <span class="narrative-shortcut-hint" data-testid="narrative-shortcut-hint">
+                  Ctrl+Enter / ⌘+Enter 提交 · Enter 换行
+                </span>
+                <p
+                  :id="narrativeBytesId"
+                  class="narrative-byte-counter"
+                  :class="{ over: isNarrativeActionOverLimit, near: isNarrativeActionNearLimit }"
+                  :aria-live="isNarrativeActionOverLimit || isNarrativeActionNearLimit ? 'polite' : 'off'"
+                  data-testid="narrative-action-bytes"
+                >
+                  {{ narrativeActionByteCount }} / {{ MAX_NARRATIVE_ACTION_BYTES }} UTF-8 字节
+                </p>
+              </div>
+              <p
+                v-if="isNarrativeActionOverLimit"
+                :id="narrativeLimitErrorId"
+                class="error-banner"
+                role="alert"
+                data-testid="narrative-action-limit-error"
+              >
+                公开行动不能超过 1024 个 UTF-8 字节。
+              </p>
+              <p
+                v-if="narrativeSubmitHint"
+                :id="narrativeSubmitHintId"
+                class="narrative-inline-hint"
+                data-testid="narrative-submit-hint"
+              >
+                {{ narrativeSubmitHint }}
+              </p>
+              <button
+                class="secondary-button narrative-submit-button"
+                data-testid="narrative-declare-submit"
+                type="submit"
+                :disabled="!canSubmitNarrativeAction"
+              >
+                {{ narrativeSubmitting ? '正在提交公开行动……' : '提交公开行动' }} <span>→</span>
+              </button>
+            </form>
+
+            <p
+              v-else
+              class="muted-copy narrative-no-character"
+              data-testid="narrative-no-character"
+            >
+              只有拥有调查员角色的玩家可以提交公开行动。
+            </p>
+
+            <p
+              v-if="isNarrativePanelBusy"
+              class="narrative-generating-hint"
+              role="status"
+              aria-live="polite"
+              data-testid="narrative-generating-hint"
+            >
+              <template v-if="isHost">叙事生成请求正在进行，请等待服务端完成返回；无需重复点击。</template>
+              <template v-else>房主已发起 AI 守秘人叙事生成，请等待本轮公开回应完成。</template>
+            </p>
+
+            <div v-if="isHost" class="narrative-host-controls" data-testid="narrative-host-controls">
+              <p class="narrative-host-kicker">房主权威控制</p>
+              <p
+                v-if="!narrativeView.batch.canGenerate && narrativeView.batch.state !== 'generating'"
+                class="muted-copy narrative-generate-hint"
+                data-testid="narrative-generate-hint"
+              >
+                <template v-if="gameSnapshot.combat?.active">战斗进行中，暂不可生成叙事。</template>
+                <template v-else-if="!room.aiConfiguration?.credentialPresent">请在上方房主 AI 配置中设置 API 密钥，以启用叙事。</template>
+                <template v-else-if="narrativeView.batch.declarationCount === 0">至少需要一名玩家提交公开行动才能生成叙事。</template>
+                <template v-else>当前无法生成叙事，请检查房间状态与 AI 配置。</template>
+              </p>
+              <button
+                class="primary-button narrative-generate-button"
+                data-testid="narrative-generate-button"
+                type="button"
+                :disabled="!canHostGenerateNarrative"
+                @click="triggerHostGenerateNarrative"
+              >
+                {{ narrativeGenerating ? '正在生成守秘人叙事……' : '生成守秘人叙事' }} <span>↗</span>
+              </button>
+            </div>
+
+            <p
+              v-else-if="!isNarrativePanelBusy && narrativeView.batch.state === 'collecting' && narrativeView.batch.declarationCount > 0"
+              class="narrative-inline-hint"
+              data-testid="narrative-host-authority-note"
+            >
+              当前已有 {{ narrativeView.batch.declarationCount }} 人提交公开行动，仅房主可发起 AI 守秘人生成本轮叙事。
+            </p>
+          </template>
+
+          <div v-if="narrativeError" class="narrative-error-box">
+            <p
+              class="error-banner narrative-error-main"
+              role="alert"
+              data-testid="narrative-error"
+            >
+              {{ narrativeError }}
+            </p>
+            <p
+              v-if="narrativeErrorGuidance"
+              class="narrative-retry-guidance"
+              data-testid="narrative-retry-guidance"
+            >
+              {{ narrativeErrorGuidance }}
+            </p>
+          </div>
+        </section>
+      </div>
     </section>
   </main>
 </template>
 
 <style scoped>
+.narrative-workspace {
+  margin-top: 24px;
+}
+
+.narrative-boundary-banner {
+  padding: 18px clamp(18px, 3vw, 28px);
+  border-color: #c5d7d2;
+  background: linear-gradient(135deg, #f3f8f6 0%, #fffdf8 72%);
+}
+
+.narrative-boundary-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 18px;
+}
+
+.narrative-workspace-title {
+  margin: 0;
+  font-size: 22px;
+}
+
+.narrative-context-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.narrative-context-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line, #d6d5c9);
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: #fffefa;
+  color: var(--muted, #647174);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.narrative-context-chip.is-actor {
+  border-color: #b9d3cd;
+  background: #edf5f1;
+  color: var(--blue-dark, #16545b);
+}
+
+.narrative-boundary-copy {
+  margin: 12px 0 0;
+  color: var(--ink, #202b2d);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.narrative-workspace-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
+  align-items: start;
+  gap: 20px;
+  margin-top: 18px;
+}
+
 .narrative-controls-card {
-  margin-top: 20px;
-  padding: clamp(22px, 4vw, 34px);
+  position: sticky;
+  top: 20px;
+  margin-top: 0;
+  padding: clamp(20px, 3.5vw, 30px);
+}
+
+.narrative-controls-heading {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.narrative-controls-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.narrative-batch-state-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: #eef1ec;
+  color: var(--muted, #647174);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.narrative-batch-state-pill.state-collecting {
+  background: #f8eadc;
+  color: #8c4a1d;
+}
+
+.narrative-batch-state-pill.state-generating {
+  background: #e8f0ed;
+  color: var(--blue-dark, #16545b);
+}
+
+.narrative-refresh-button {
+  min-height: 36px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.narrative-loading {
+  margin: 16px 0 0;
+  font-size: 14px;
+}
+
+.narrative-workflow-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.narrative-workflow-step {
+  border: 1px solid var(--line, #d6d5c9);
+  border-radius: 8px;
+  padding: 7px 8px;
+  background: #faf7f0;
+  color: var(--muted, #647174);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  line-height: 1.35;
+}
+
+.narrative-workflow-step.is-active {
+  border-color: var(--blue, #1f6f78);
+  background: #e8f0ed;
+  color: var(--blue-dark, #16545b);
+}
+
+.narrative-workflow-step.is-done {
+  border-color: #b7d6c4;
+  background: #e7f2ea;
+  color: #216443;
 }
 
 .narrative-batch-meta {
@@ -1178,30 +1630,81 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  margin-top: 16px;
+  gap: 8px 12px;
+  margin-top: 14px;
   color: var(--muted, #647174);
   font: 600 12px/1.3 "SFMono-Regular", Consolas, monospace;
+}
+
+.narrative-batch-revision {
+  color: var(--muted, #647174);
 }
 
 .narrative-submitted-badge {
   color: var(--green, #2d855e);
 }
 
+.narrative-actor-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 14px;
+  border: 1px solid #d5e2dd;
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: #f4f9f7;
+  font-size: 13px;
+}
+
+.narrative-actor-tag {
+  border-radius: 6px;
+  padding: 2px 7px;
+  background: #dcece7;
+  color: var(--blue-dark, #16545b);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.narrative-actor-state {
+  margin-left: auto;
+  color: var(--muted, #647174);
+  font-size: 12px;
+}
+
 .narrative-public-note {
   margin: 0 0 10px;
-  font-size: 13px;
+  border-left: 3px solid var(--blue, #1f6f78);
+  border-radius: 4px;
+  padding: 8px 10px;
+  background: #f5f8f7;
+  color: var(--muted, #647174);
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .narrative-textarea {
   width: 100%;
+  min-height: 104px;
   border: 1px solid var(--line, #d6d5c9);
   border-radius: 8px;
   padding: 12px 14px;
   color: var(--ink, #202b2d);
   background: #fffefa;
   font: inherit;
+  line-height: 1.6;
   resize: vertical;
+}
+
+.narrative-textarea:disabled {
+  background: #f3f1ea;
+  color: var(--muted, #647174);
+  cursor: not-allowed;
+}
+
+.narrative-textarea[aria-invalid="true"] {
+  border-color: var(--red, #a33f3f);
+  background: #fff7f5;
 }
 
 .narrative-textarea:focus-visible {
@@ -1209,15 +1712,55 @@ onBeforeUnmount(() => {
   outline-offset: 3px;
 }
 
+.narrative-input-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-top: 8px;
+}
+
+.narrative-shortcut-hint {
+  color: var(--muted, #647174);
+  font-size: 11px;
+}
+
 .narrative-byte-counter {
-  margin: 8px 0 0;
+  margin: 0;
   color: var(--muted, #647174);
   font: 600 11px/1.2 "SFMono-Regular", Consolas, monospace;
   text-align: right;
 }
 
+.narrative-byte-counter.near {
+  color: #9e5320;
+}
+
 .narrative-byte-counter.over {
   color: var(--red, #a33f3f);
+}
+
+.narrative-inline-hint {
+  margin: 12px 0 0;
+  border-left: 3px solid var(--line, #d6d5c9);
+  border-radius: 4px;
+  padding: 8px 10px;
+  background: #faf7f0;
+  color: var(--muted, #647174);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.narrative-generating-hint {
+  margin: 14px 0 0;
+  border-left: 4px solid var(--blue, #1f6f78);
+  border-radius: 4px;
+  padding: 10px 12px;
+  background: #e8f0ed;
+  color: var(--blue-dark, #16545b);
+  font-size: 13px;
+  line-height: 1.55;
 }
 
 .narrative-no-character {
@@ -1226,10 +1769,80 @@ onBeforeUnmount(() => {
 }
 
 .narrative-submit-button {
-  margin-top: 16px;
+  margin-top: 14px;
+}
+
+.narrative-host-controls {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line, #d6d5c9);
+}
+
+.narrative-host-kicker {
+  margin: 0 0 8px;
+  color: var(--blue, #1f6f78);
+  font: 700 11px/1.2 "SFMono-Regular", Consolas, monospace;
+  letter-spacing: 0.12em;
+}
+
+.narrative-generate-hint {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.55;
 }
 
 .narrative-generate-button {
-  margin-top: 18px;
+  margin-top: 0;
+}
+
+.narrative-submit-button:disabled,
+.narrative-generate-button:disabled,
+.narrative-refresh-button:disabled {
+  cursor: not-allowed;
+}
+
+.narrative-error-box {
+  margin-top: 16px;
+}
+
+.narrative-error-main {
+  margin-top: 0;
+}
+
+.narrative-retry-guidance {
+  margin: 8px 0 0;
+  border-left: 3px solid var(--orange, #ef8952);
+  border-radius: 4px;
+  padding: 8px 10px;
+  background: #fbf3eb;
+  color: var(--ink, #202b2d);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+@media (max-width: 920px) {
+  .narrative-workspace-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .narrative-controls-card {
+    position: static;
+  }
+}
+
+@media (max-width: 600px) {
+  .narrative-workflow-steps {
+    grid-template-columns: 1fr;
+  }
+
+  .narrative-actor-state {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .narrative-refresh-button {
+    min-height: 44px;
+    padding: 0 12px;
+  }
 }
 </style>
