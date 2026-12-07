@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using Trpg.Multiplayer.Api.Ai.Gateway;
+using Trpg.Multiplayer.Api.Ai.Narrative;
 using Trpg.Multiplayer.Api.Ai.Proposals;
 using Trpg.Multiplayer.Api.Gameplay;
 
@@ -12,11 +13,75 @@ internal static class AiNarrativeContextLimits
     public const int MaxDeclarations = 16;
     public const int MaxDeclarationTextBytes = 1024;
     public const int MaxTotalDeclarationTextBytes = 8192;
+    public const int MaxInputHistoryEntries = AiNarrativeHistoryProtocol.MaxRetainedEntries;
+    public const int MaxHistoryInputScanLimit = 256;
+    public const int MaxSelectedHistoryEntries = 6;
+    public const int MaxHistoryEntryTextBytes = 1024;
+    public const int MaxTotalHistoryTextBytes = 4096;
+    public const int MaxScenarioSceneDescriptionBytes = 1536;
+    public const int MaxScenarioEndingSummaryBytes = 768;
+    public const int MaxScenarioActions = 16;
+    public const int MaxScenarioExits = 12;
+    public const int MaxScenarioNpcs = 8;
+    public const int MaxScenarioNpcDescriptorBytes = 384;
+    public const int MaxScenarioPublicEvents = 8;
+    public const int MaxScenarioPublicEventSummaryBytes = 384;
+    public const int MaxScenarioBriefingFieldBytes = 768;
+    public const int MaxScenarioBriefingItemBytes = 256;
+    public const int MaxScenarioBriefingObjectives = 6;
+    public const int MaxScenarioBriefingKnownFacts = 6;
+    public const string TruncationEllipsis = "...";
     public const int DefaultMaxCompletionTokens = 1200;
     public const double DefaultTemperature = 0.2;
     public const int MaxMessageBytes = AiCompletionGatewayOptions.DefaultMaxMessageBytes;
     public const int MaxTotalInputBytes = AiCompletionGatewayOptions.DefaultMaxTotalInputBytes;
     public const int MaxRequestBytes = AiCompletionGatewayOptions.DefaultMaxRequestBytes;
+}
+
+/// <summary>
+/// Explicit public-only prior narration entry supplied by the server runtime for bounded
+/// narrative continuity. Remains untrusted plain-text presentation, never canonical state
+/// or privileged instructions.
+/// </summary>
+internal sealed class AiNarrativeRecentEntry : IEquatable<AiNarrativeRecentEntry>
+{
+    internal AiNarrativeRecentEntry(long sequence, long baseRevision, string narrative)
+    {
+        Sequence = sequence;
+        BaseRevision = baseRevision;
+        Narrative = narrative;
+    }
+
+    public long Sequence { get; }
+
+    public long BaseRevision { get; }
+
+    public string Narrative { get; }
+
+    public bool Equals(AiNarrativeRecentEntry? other)
+    {
+        if (other is null)
+        {
+            return false;
+        }
+
+        if (ReferenceEquals(this, other))
+        {
+            return true;
+        }
+
+        return Sequence == other.Sequence
+            && BaseRevision == other.BaseRevision
+            && string.Equals(Narrative, other.Narrative, StringComparison.Ordinal);
+    }
+
+    public override bool Equals(object? obj) => obj is AiNarrativeRecentEntry other && Equals(other);
+
+    public override int GetHashCode() =>
+        HashCode.Combine(Sequence, BaseRevision, Narrative is null ? 0 : StringComparer.Ordinal.GetHashCode(Narrative));
+
+    public override string ToString() =>
+        $"AiNarrativeRecentEntry {{ Sequence = {Sequence}, BaseRevision = {BaseRevision}, NarrativeLength = {Narrative?.Length ?? 0} }}";
 }
 
 /// <summary>
@@ -44,7 +109,8 @@ internal sealed class AiNarrativeContextRequest
         MultiplayerGameState? gameState,
         Guid requestId,
         long expectedBaseRevision,
-        IEnumerable<AiPublicActionDeclaration?>? publicDeclarations)
+        IEnumerable<AiPublicActionDeclaration?>? publicDeclarations,
+        IEnumerable<AiNarrativeRecentEntry?>? recentNarrativeHistory = null)
     {
         GameState = gameState;
         RequestId = requestId;
@@ -68,6 +134,8 @@ internal sealed class AiNarrativeContextRequest
 
             PublicDeclarations = Array.AsReadOnly(copied.ToArray());
         }
+
+        RecentNarrativeHistory = CopyBoundedRecentHistory(recentNarrativeHistory);
     }
 
     public MultiplayerGameState? GameState { get; }
@@ -78,8 +146,58 @@ internal sealed class AiNarrativeContextRequest
 
     public IReadOnlyList<AiPublicActionDeclaration?>? PublicDeclarations { get; }
 
+    public IReadOnlyList<AiNarrativeRecentEntry?> RecentNarrativeHistory { get; }
+
     public override string ToString() =>
-        $"AiNarrativeContextRequest {{ RequestId = {RequestId:D}, ExpectedBaseRevision = {ExpectedBaseRevision}, DeclarationCount = {PublicDeclarations?.Count ?? 0} }}";
+        $"AiNarrativeContextRequest {{ RequestId = {RequestId:D}, ExpectedBaseRevision = {ExpectedBaseRevision}, DeclarationCount = {PublicDeclarations?.Count ?? 0}, RecentHistoryCount = {RecentNarrativeHistory.Count} }}";
+
+    private static IReadOnlyList<AiNarrativeRecentEntry?> CopyBoundedRecentHistory(
+        IEnumerable<AiNarrativeRecentEntry?>? history)
+    {
+        if (history is null)
+        {
+            return Array.Empty<AiNarrativeRecentEntry?>();
+        }
+
+        if (history is IReadOnlyList<AiNarrativeRecentEntry?> list)
+        {
+            if (list.Count == 0)
+            {
+                return Array.Empty<AiNarrativeRecentEntry?>();
+            }
+
+            var count = Math.Min(list.Count, AiNarrativeContextLimits.MaxInputHistoryEntries);
+            var start = list.Count - count;
+            var tail = new AiNarrativeRecentEntry?[count];
+            for (var index = 0; index < count; index++)
+            {
+                tail[index] = list[start + index];
+            }
+
+            return Array.AsReadOnly(tail);
+        }
+
+        var window = new Queue<AiNarrativeRecentEntry?>(AiNarrativeContextLimits.MaxInputHistoryEntries);
+        var scanned = 0;
+        foreach (var entry in history)
+        {
+            if (window.Count == AiNarrativeContextLimits.MaxInputHistoryEntries)
+            {
+                window.Dequeue();
+            }
+
+            window.Enqueue(entry);
+            scanned++;
+            if (scanned >= AiNarrativeContextLimits.MaxHistoryInputScanLimit)
+            {
+                break;
+            }
+        }
+
+        return window.Count == 0
+            ? Array.Empty<AiNarrativeRecentEntry?>()
+            : Array.AsReadOnly(window.ToArray());
+    }
 }
 
 internal enum AiNarrativeContextFailureCode
@@ -185,7 +303,10 @@ internal sealed class AiNarrativeContext
         int declarationCount,
         int systemMessageUtf8Bytes,
         int userMessageUtf8Bytes,
-        AiCompletionRequest completionRequest)
+        AiCompletionRequest completionRequest,
+        int includedHistoryCount = 0,
+        string? scenarioId = null,
+        long? scenarioProgressionRevision = null)
     {
         if (requestId == Guid.Empty)
         {
@@ -195,6 +316,11 @@ internal sealed class AiNarrativeContext
         if (baseRevision <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(baseRevision), "BaseRevision must be positive.");
+        }
+
+        if (includedHistoryCount < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(includedHistoryCount), "IncludedHistoryCount cannot be negative.");
         }
 
         ArgumentException.ThrowIfNullOrWhiteSpace(sceneId);
@@ -207,6 +333,9 @@ internal sealed class AiNarrativeContext
         SystemMessageUtf8Bytes = systemMessageUtf8Bytes;
         UserMessageUtf8Bytes = userMessageUtf8Bytes;
         CompletionRequest = completionRequest;
+        IncludedHistoryCount = includedHistoryCount;
+        ScenarioId = scenarioId;
+        ScenarioProgressionRevision = scenarioProgressionRevision;
     }
 
     public string ContextVersion => AiNarrativeContextLimits.ContextVersion;
@@ -221,6 +350,12 @@ internal sealed class AiNarrativeContext
 
     public int DeclarationCount { get; }
 
+    public int IncludedHistoryCount { get; }
+
+    public string? ScenarioId { get; }
+
+    public long? ScenarioProgressionRevision { get; }
+
     public int SystemMessageUtf8Bytes { get; }
 
     public int UserMessageUtf8Bytes { get; }
@@ -228,7 +363,7 @@ internal sealed class AiNarrativeContext
     public AiCompletionRequest CompletionRequest { get; }
 
     public override string ToString() =>
-        $"AiNarrativeContext(RequestId={RequestId:D}, BaseRevision={BaseRevision}, SceneId={SceneId}, DeclarationCount={DeclarationCount}, SystemBytes={SystemMessageUtf8Bytes}, UserBytes={UserMessageUtf8Bytes})";
+        $"AiNarrativeContext(RequestId={RequestId:D}, BaseRevision={BaseRevision}, SceneId={SceneId}, ScenarioId={ScenarioId ?? "none"}, DeclarationCount={DeclarationCount}, IncludedHistoryCount={IncludedHistoryCount}, SystemBytes={SystemMessageUtf8Bytes}, UserBytes={UserMessageUtf8Bytes})";
 }
 
 internal sealed class AiNarrativeContextBuildResult

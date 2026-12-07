@@ -2,9 +2,12 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using Trpg.Multiplayer.Api.Ai.Context;
 using Trpg.Multiplayer.Api.Ai.Gateway;
+using Trpg.Multiplayer.Api.Ai.Narrative;
+using Trpg.Multiplayer.Api.Ai.Proposals;
 using Trpg.Multiplayer.Api.Ai.Runtime;
 using Trpg.Multiplayer.Api.Gameplay;
 using Trpg.Multiplayer.Api.Rooms;
+using Trpg.Multiplayer.Api.Scenario;
 using Xunit;
 
 namespace Trpg.Multiplayer.Api.Tests.Ai.Runtime;
@@ -510,6 +513,343 @@ public sealed class AiNarrativeRuntimeOrchestratorTests
         }
     }
 
+    [Fact]
+    public async Task Generate_MultiTurnAndRestoredCheckpoint_FeedsBoundedChronologicalHistoryAndIsolatesRooms()
+    {
+        var fixture = NarrativeRuntimeTestFixture.CreateDefault(revision: 3);
+        var roomB = fixture.AddRoom(revision: 3);
+        var roomC = fixture.AddRoom(revision: 5);
+
+        var turnCounter = 0;
+        var executor = new ScriptedNarrativeCompletionExecutor((roomId, context, _) =>
+        {
+            string narrative;
+            if (roomId == fixture.RoomId)
+            {
+                var turn = Interlocked.Increment(ref turnCounter);
+                narrative = $"ROOM_A_BEAT_{turn}";
+            }
+            else if (roomId == roomB.RoomId)
+            {
+                narrative = "ROOM_B_ISOLATED_SENTINEL";
+            }
+            else
+            {
+                narrative = "ROOM_C_POST_RESUME_BEAT";
+            }
+
+            return Task.FromResult(AiCompletionResult.Succeeded(
+                CreateProposalJson(context.RequestId, context.BaseRevision, narrative),
+                latencyMs: 5));
+        });
+
+        var orchestrator = fixture.CreateOrchestrator(executor);
+
+        // Run 8 consecutive turns in Room A to exceed the 6-entry bounded prompt window.
+        for (var turn = 1; turn <= 8; turn++)
+        {
+            var declare = await orchestrator.DeclareActionAsync(new DeclareNarrativeActionCommand(
+                fixture.RoomId,
+                fixture.HostPlayerId,
+                ExpectedGameRevision: 3,
+                fixture.CharHostId,
+                $"Room A turn {turn} action."));
+            Assert.True(declare.IsSuccess);
+
+            var generate = await orchestrator.GenerateAsync(new GenerateNarrativeCommand(
+                fixture.RoomId,
+                fixture.HostPlayerId,
+                ExpectedGameRevision: 3));
+            Assert.True(generate.IsSuccess);
+        }
+
+        // Run a turn in Room B to verify strict cross-room history isolation.
+        Assert.True((await orchestrator.DeclareActionAsync(new DeclareNarrativeActionCommand(
+            roomB.RoomId,
+            roomB.HostPlayerId,
+            ExpectedGameRevision: 3,
+            roomB.CharHostId,
+            "Room B listens quietly."))).IsSuccess);
+        Assert.True((await orchestrator.GenerateAsync(new GenerateNarrativeCommand(
+            roomB.RoomId,
+            roomB.HostPlayerId,
+            ExpectedGameRevision: 3))).IsSuccess);
+
+        var roomACalls = executor.CapturedCalls.Where(call => call.RoomId == fixture.RoomId).ToArray();
+        Assert.Equal(8, roomACalls.Length);
+
+        // Turn 1: no prior history.
+        Assert.Equal(0, roomACalls[0].Context.IncludedHistoryCount);
+        using (var doc1 = JsonDocument.Parse(roomACalls[0].Context.CompletionRequest.Messages[1].Content))
+        {
+            Assert.False(doc1.RootElement.TryGetProperty("recentPublicNarrative", out _));
+        }
+
+        // Turn 2: sees Turn 1 narration.
+        Assert.Equal(1, roomACalls[1].Context.IncludedHistoryCount);
+        using (var doc2 = JsonDocument.Parse(roomACalls[1].Context.CompletionRequest.Messages[1].Content))
+        {
+            var history = doc2.RootElement.GetProperty("recentPublicNarrative");
+            Assert.Equal(1, history.GetArrayLength());
+            Assert.Equal(1L, history[0].GetProperty("sequence").GetInt64());
+            Assert.Equal("ROOM_A_BEAT_1", history[0].GetProperty("narrative").GetString());
+        }
+
+        // Turn 8 (with 7 prior turns): bounded to newest 6 entries [2..7] in chronological order.
+        Assert.Equal(AiNarrativeContextLimits.MaxSelectedHistoryEntries, roomACalls[7].Context.IncludedHistoryCount);
+        var turn8Payload = roomACalls[7].Context.CompletionRequest.Messages[1].Content;
+        Assert.DoesNotContain("ROOM_A_BEAT_1", turn8Payload, StringComparison.Ordinal);
+        Assert.DoesNotContain("ROOM_B_ISOLATED_SENTINEL", turn8Payload, StringComparison.Ordinal);
+        using (var doc8 = JsonDocument.Parse(turn8Payload))
+        {
+            var history = doc8.RootElement.GetProperty("recentPublicNarrative");
+            Assert.Equal(6, history.GetArrayLength());
+            Assert.Equal(
+                new long[] { 2, 3, 4, 5, 6, 7 },
+                Enumerable.Range(0, 6).Select(i => history[i].GetProperty("sequence").GetInt64()).ToArray());
+            Assert.Equal("ROOM_A_BEAT_2", history[0].GetProperty("narrative").GetString());
+            Assert.Equal("ROOM_A_BEAT_7", history[5].GetProperty("narrative").GetString());
+        }
+
+        // Room B never receives any Room A history.
+        var roomBCall = Assert.Single(executor.CapturedCalls, call => call.RoomId == roomB.RoomId);
+        Assert.Equal(0, roomBCall.Context.IncludedHistoryCount);
+        Assert.DoesNotContain("ROOM_A_BEAT_", roomBCall.Context.CompletionRequest.Messages[1].Content, StringComparison.Ordinal);
+
+        // Restored checkpoint history in Room C flows into the next generation context.
+        var restoredHistory = AiNarrativeHistory.Create(roomC.RoomId.ToString("D"));
+        for (var seq = 1; seq <= 3; seq++)
+        {
+            var append = restoredHistory.TryAppend(
+                new AiNarrativeProposal(Guid.NewGuid(), baseRevision: 4, $"CHECKPOINT_RESTORED_BEAT_{seq}"),
+                expectedHistorySequence: seq - 1,
+                currentGameRevision: 4);
+            Assert.True(append.IsSuccess);
+            restoredHistory = append.History;
+        }
+
+        Assert.True(fixture.RoomStore.TryGet(roomC.RoomId, out var roomCSession));
+        Assert.True(orchestrator.TryRestoreCheckpointUnderGate(roomCSession!, gameRevision: 5, restoredHistory));
+
+        Assert.True((await orchestrator.DeclareActionAsync(new DeclareNarrativeActionCommand(
+            roomC.RoomId,
+            roomC.HostPlayerId,
+            ExpectedGameRevision: 5,
+            roomC.CharHostId,
+            "We resume investigating."))).IsSuccess);
+        Assert.True((await orchestrator.GenerateAsync(new GenerateNarrativeCommand(
+            roomC.RoomId,
+            roomC.HostPlayerId,
+            ExpectedGameRevision: 5))).IsSuccess);
+
+        var roomCCall = Assert.Single(executor.CapturedCalls, call => call.RoomId == roomC.RoomId);
+        Assert.Equal(3, roomCCall.Context.IncludedHistoryCount);
+        using (var docC = JsonDocument.Parse(roomCCall.Context.CompletionRequest.Messages[1].Content))
+        {
+            var history = docC.RootElement.GetProperty("recentPublicNarrative");
+            Assert.Equal(3, history.GetArrayLength());
+            Assert.Equal("CHECKPOINT_RESTORED_BEAT_1", history[0].GetProperty("narrative").GetString());
+            Assert.Equal("CHECKPOINT_RESTORED_BEAT_3", history[2].GetProperty("narrative").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task DeclareAndGenerate_PinnedScenarioRoom_UsesPinnedScenarioContextIsolatesPrivateStateAndRejectsUnrecognizedScenarioScene()
+    {
+        var fixture = NarrativeRuntimeTestFixture.CreateDefault(revision: 6);
+        var scenarioState = CreateRuntimePinnedScenario(
+            fixture.HostPlayerId,
+            fixture.CharHostId,
+            currentSceneId: "study",
+            triggeredPublicEventIds: ["event_key_found"]);
+        fixture.SetScenario(scenarioState, revision: 6);
+        var originalState = fixture.GetGameState();
+
+        var executor = new ScriptedNarrativeCompletionExecutor((_, context, _) =>
+            Task.FromResult(AiCompletionResult.Succeeded(
+                CreateProposalJson(context.RequestId, context.BaseRevision, "壁炉余烬在书房的微风中轻轻跳动。"),
+                latencyMs: 9)));
+
+        var orchestrator = fixture.CreateOrchestrator(executor);
+
+        var declare = await orchestrator.DeclareActionAsync(new DeclareNarrativeActionCommand(
+            fixture.RoomId,
+            fixture.HostPlayerId,
+            ExpectedGameRevision: 6,
+            fixture.CharHostId,
+            "我靠近书桌查看纸张。"));
+        Assert.True(declare.IsSuccess);
+        AssertProjectionPrivacyAndWireShape(declare.Value!, fixture, "我靠近书桌查看纸张。");
+
+        var generate = await orchestrator.GenerateAsync(new GenerateNarrativeCommand(
+            fixture.RoomId,
+            fixture.HostPlayerId,
+            ExpectedGameRevision: 6));
+        Assert.True(generate.IsSuccess);
+        AssertSameCanonicalStateUnchanged(originalState, fixture.GetGameState());
+        AssertProjectionPrivacyAndWireShape(generate.Value!.Projection, fixture, "我靠近书桌查看纸张。");
+
+        var captured = Assert.Single(executor.CapturedCalls);
+        Assert.Equal("study", captured.Context.SceneId);
+        Assert.Equal("blackwood-manor", captured.Context.ScenarioId);
+        Assert.Equal(3L, captured.Context.ScenarioProgressionRevision);
+
+        var userJson = captured.Context.CompletionRequest.Messages[1].Content;
+        using (var doc = JsonDocument.Parse(userJson))
+        {
+            var root = doc.RootElement;
+            Assert.Equal("study", root.GetProperty("publicScene").GetProperty("sceneId").GetString());
+            Assert.Equal("blackwood-manor", root.GetProperty("publicScenario").GetProperty("scenarioId").GetString());
+            Assert.Equal(1, root.GetProperty("publicScenario").GetProperty("triggeredPublicEvents").GetArrayLength());
+            Assert.Equal(1, root.GetProperty("publicScene").GetProperty("publicExits").GetArrayLength());
+            Assert.Equal("cellar", root.GetProperty("publicScene").GetProperty("publicExits")[0].GetProperty("destinationSceneId").GetString());
+        }
+
+        string[] forbiddenSentinels =
+        [
+            InvestigationDefinition.SceneId,
+            InvestigationDefinition.SearchDeskActionLabel,
+            "RUNTIME_KEEPER_GUIDE_SECRET",
+            "RUNTIME_SCENE_KEEPER_NOTES",
+            "RUNTIME_NPC_KEEPER_NOTES",
+            "RUNTIME_PRIVATE_CLUE_SECRET",
+            "RUNTIME_LOCKED_EXIT_SECRET",
+            "RUNTIME_UNTRIGGERED_EVENT_SECRET",
+            "hidden-sanctum"
+        ];
+        foreach (var sentinel in forbiddenSentinels)
+        {
+            Assert.DoesNotContain(sentinel, userJson, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Regression check for runtime defect: when a pinned scenario points to an unrecognized scene,
+        // the orchestrator MUST fail closed even though legacy InvestigationState defaults to warehouse-office.
+        var corruptedScenario = CreateRuntimePinnedScenario(
+            fixture.HostPlayerId,
+            fixture.CharHostId,
+            currentSceneId: "corrupted_unrecognized_scene_99",
+            triggeredPublicEventIds: []);
+        fixture.SetScenario(corruptedScenario, revision: 7);
+
+        var corruptedProjection = await orchestrator.GetProjectionAsync(fixture.RoomId, fixture.HostPlayerId);
+        Assert.True(corruptedProjection.IsSuccess);
+        Assert.False(corruptedProjection.Value!.Batch.CanSubmit);
+        Assert.False(corruptedProjection.Value.Batch.CanGenerate);
+
+        var corruptedDeclare = await orchestrator.DeclareActionAsync(new DeclareNarrativeActionCommand(
+            fixture.RoomId,
+            fixture.HostPlayerId,
+            ExpectedGameRevision: 7,
+            fixture.CharHostId,
+            "我尝试行动。"));
+        Assert.False(corruptedDeclare.IsSuccess);
+        Assert.Equal(AiNarrativeRuntimeErrorCode.InvalidGameState, corruptedDeclare.Error!.Code);
+        Assert.Equal(1, executor.CallCount);
+    }
+
+    private static void AssertSameCanonicalStateUnchanged(MultiplayerGameState before, MultiplayerGameState after)
+    {
+        Assert.Same(before, after);
+        Assert.Equal(before.Revision, after.Revision);
+    }
+
+    private static ScenarioGameState CreateRuntimePinnedScenario(
+        Guid ownerPlayerId,
+        Guid characterId,
+        string currentSceneId,
+        IReadOnlyList<string> triggeredPublicEventIds)
+    {
+        var scenarioRef = new ScenarioRef("blackwood-manor", 1, new string('c', 64));
+        var briefing = new ScenarioBriefing(
+            subtitle: "雨夜调查",
+            era: "1920s",
+            playerRole: "调查员",
+            premise: "调查黑木庄园异常。",
+            knownFacts: ["暴雨切断了道路。"],
+            objectives: ["查明书房异响。"],
+            opening: "暴雨拍打着黑木庄园的窗格。",
+            contentNote: null);
+        var publicEvents = new[]
+        {
+            new ScenarioPublicEventDefinition("event_key_found", "发现钥匙", "桌旁发现了黄铜钥匙。"),
+            new ScenarioPublicEventDefinition("event_secret_door", "RUNTIME_UNTRIGGERED_EVENT_SECRET", "Untriggered summary.")
+        };
+        var study = new ScenarioSceneDefinition(
+            sceneId: "study",
+            title: "书房",
+            publicDescription: "昏暗的书房里弥漫着潮湿纸张的气味。",
+            isEnding: false,
+            endingOutcome: null,
+            endingSummary: null,
+            actions:
+            [
+                new ScenarioActionDefinition(
+                    "search-fireplace",
+                    "检查壁炉",
+                    "spotHidden",
+                    "hard",
+                    new ScenarioClueRewardDefinition("clue-fireplace", "RUNTIME_PRIVATE_CLUE_SECRET", "Secret clue body."),
+                    "event_secret_door")
+            ],
+            exits:
+            [
+                new ScenarioExitDefinition("exit-cellar", "进入地窖", "cellar", ["event_key_found"]),
+                new ScenarioExitDefinition("exit-sanctum", "RUNTIME_LOCKED_EXIT_SECRET", "hidden-sanctum", ["event_secret_door"])
+            ],
+            npcs:
+            [
+                new ScenarioNpcDefinition("npc-butler", "老管家", "神色不安的管家。", "guarded", "RUNTIME_NPC_KEEPER_NOTES")
+            ],
+            keeperNotes: "RUNTIME_SCENE_KEEPER_NOTES");
+        var cellar = new ScenarioSceneDefinition(
+            sceneId: "cellar",
+            title: "地窖",
+            publicDescription: "潮湿的石阶通向漆黑的地窖。",
+            isEnding: false,
+            endingOutcome: null,
+            endingSummary: null,
+            actions: [],
+            exits: [],
+            npcs: [],
+            keeperNotes: null);
+        var definition = new ScenarioDefinition(
+            ScenarioLimits.SchemaVersion,
+            "blackwood-manor",
+            1,
+            "黑木庄园",
+            ScenarioLimits.SupportedSystem,
+            ScenarioMetadata.Empty,
+            briefing,
+            keeperGuide: "RUNTIME_KEEPER_GUIDE_SECRET",
+            initialSceneId: "study",
+            publicEvents: publicEvents,
+            scenes: [study, cellar]);
+        var package = new ScenarioPackage(scenarioRef, definition, FixedTimestamp, ownerPlayerId);
+        var clues = new[]
+        {
+            new ScenarioDiscoveredClueRecord(
+                ownerPlayerId,
+                characterId,
+                "study",
+                "search-fireplace",
+                "clue-private-1",
+                "RUNTIME_PRIVATE_CLUE_SECRET",
+                "Private discovered clue body.",
+                Guid.NewGuid(),
+                ProgressionRevision: 3,
+                FixedTimestamp)
+        };
+        var progression = new ScenarioProgressionState(
+            scenarioRef,
+            currentSceneId,
+            transitionCount: 0,
+            progressionRevision: 3,
+            attempts: [],
+            discoveredClues: clues,
+            triggeredPublicEventIds: triggeredPublicEventIds);
+        return new ScenarioGameState(package, progression);
+    }
+
     internal static string CreateProposalJson(Guid requestId, long baseRevision, string narrative) =>
         JsonSerializer.Serialize(new
         {
@@ -819,7 +1159,25 @@ public sealed class AiNarrativeRuntimeOrchestratorTests
                 current.Characters,
                 current.LastCheck,
                 current.Combat,
-                current.Investigation);
+                current.Investigation,
+                current.Scenario);
+            Assert.True(GameStateStore.TryReplace(current, replacement));
+        }
+
+        public void SetScenario(ScenarioGameState? scenario, long revision, Guid? roomId = null)
+        {
+            var targetId = roomId ?? RoomId;
+            var current = GetGameState(targetId);
+            var replacement = new MultiplayerGameState(
+                current.RoomId,
+                revision,
+                current.Status,
+                current.CreatedAt,
+                current.Characters,
+                current.LastCheck,
+                current.Combat,
+                current.Investigation,
+                scenario);
             Assert.True(GameStateStore.TryReplace(current, replacement));
         }
 
