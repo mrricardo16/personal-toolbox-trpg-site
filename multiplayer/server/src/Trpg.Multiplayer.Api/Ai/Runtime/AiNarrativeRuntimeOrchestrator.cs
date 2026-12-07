@@ -523,11 +523,13 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
                     gameState.Revision);
             }
 
+            var recentHistory = ExtractRecentHistory(roomRuntime?.History);
             var contextResult = _contextBuilder.Build(new AiNarrativeContextRequest(
                 gameState,
                 sealedRequest.RequestId,
                 sealedRequest.BaseRevision,
-                publicDeclarations));
+                publicDeclarations,
+                recentHistory));
             if (!contextResult.IsSuccess || contextResult.Context is null)
             {
                 _batchScheduler.FailRequest(sealedRequest.Token, AiRequestFailureReason.ValidationFailed);
@@ -1260,9 +1262,27 @@ internal sealed class AiNarrativeRuntimeOrchestrator : IAiNarrativeRuntimeOrches
             : null;
 
     private static bool IsRecognizedScene(MultiplayerGameState gameState) =>
-        gameState.Investigation is not null
-        && InvestigationDefinition.TryGetScene(gameState.Investigation.SceneId, out var authoredScene)
-        && authoredScene is not null;
+        AiNarrativeContextBuilder.IsRecognizedScene(gameState);
+
+    private static IReadOnlyList<AiNarrativeRecentEntry>? ExtractRecentHistory(AiNarrativeHistory? history)
+    {
+        if (history is null || history.Entries.Count == 0)
+        {
+            return null;
+        }
+
+        var entries = new AiNarrativeRecentEntry[history.Entries.Count];
+        for (var index = 0; index < history.Entries.Count; index++)
+        {
+            var entry = history.Entries[index];
+            entries[index] = new AiNarrativeRecentEntry(
+                entry.Sequence,
+                entry.BaseRevision,
+                entry.Narrative);
+        }
+
+        return Array.AsReadOnly(entries);
+    }
 
     private static AiNarrativeRuntimeErrorCode? ValidateOwnedEligibleCharacter(
         MultiplayerGameState gameState,
