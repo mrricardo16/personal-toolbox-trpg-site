@@ -65,11 +65,7 @@ builder.Services.AddSingleton<RoomScenarioCatalog>();
 builder.Services.AddSingleton<MemberRecoveryProofs>();
 builder.Services.AddSingleton<CampaignCheckpointRuntime>();
 builder.Services.AddSingleton<CampaignResumeRuntime>();
-if (builder.Configuration["CampaignPersistence:DatabasePath"] is { } checkpointPath)
-{
-    builder.Services.AddSingleton(new CampaignPersistenceOptions(checkpointPath));
-    builder.Services.AddSingleton<ICampaignCheckpointRepository, SqliteCampaignCheckpointRepository>();
-}
+builder.Services.AddConfiguredCampaignPersistence(builder.Configuration);
 
 var app = builder.Build();
 

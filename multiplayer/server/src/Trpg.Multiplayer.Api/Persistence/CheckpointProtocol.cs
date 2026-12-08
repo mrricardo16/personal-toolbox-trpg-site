@@ -169,8 +169,8 @@ internal static class CheckpointErrorCodes
         CheckpointErrorCode.AlreadyExists => "A checkpoint already exists for this campaign.",
         CheckpointErrorCode.StaleCheckpointRevision => "Expected checkpoint revision does not match the committed revision.",
         CheckpointErrorCode.DataCorrupted => "Stored checkpoint data failed integrity verification or database validation.",
-        CheckpointErrorCode.StorageSchemaIncompatible => "SQLite persistence database schema is incompatible with this server version.",
-        CheckpointErrorCode.StorageUnavailable => "SQLite persistence storage is currently unavailable.",
+        CheckpointErrorCode.StorageSchemaIncompatible => "Campaign persistence database schema is incompatible with this server version.",
+        CheckpointErrorCode.StorageUnavailable => "Campaign persistence storage is currently unavailable.",
         CheckpointErrorCode.OperationCancelled => "Persistence operation was cancelled.",
         _ => "Persistence operation failed."
     };

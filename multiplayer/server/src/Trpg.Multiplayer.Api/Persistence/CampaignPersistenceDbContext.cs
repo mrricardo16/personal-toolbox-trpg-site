@@ -77,8 +77,8 @@ internal sealed class CampaignCheckpointRevisionEntity
 }
 
 /// <summary>
-/// Internal EF Core SQLite context for Phase 4B durable campaign checkpoints.
-/// Managed exclusively by <see cref="SqliteCampaignCheckpointRepository"/>.
+/// Internal EF Core context for durable campaign checkpoints (SQLite and PostgreSQL).
+/// Managed exclusively by persistence checkpoint repositories.
 /// </summary>
 internal sealed class CampaignPersistenceDbContext(DbContextOptions<CampaignPersistenceDbContext> options)
     : DbContext(options)

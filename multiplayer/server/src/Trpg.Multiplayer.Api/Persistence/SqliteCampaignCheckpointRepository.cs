@@ -1,7 +1,4 @@
 using System.Data.Common;
-using System.Globalization;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -23,55 +20,6 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
     private const int SqliteErrorCodeFormat = 24;
     private const int SqliteErrorCodeNotADb = 26;
     private const int MaxBusyRetries = 6;
-
-    private static readonly string[] RequiredTables =
-    [
-        "persistence_schema_metadata",
-        "campaign_checkpoints",
-        "campaign_checkpoint_revisions"
-    ];
-
-    private static readonly IReadOnlyDictionary<string, string[]> RequiredColumns =
-        new Dictionary<string, string[]>(StringComparer.Ordinal)
-        {
-            ["persistence_schema_metadata"] =
-            [
-                "id",
-                "schema_version",
-                "initialized_at_utc"
-            ],
-            ["campaign_checkpoints"] =
-            [
-                "campaign_id",
-                "room_id",
-                "schema_version",
-                "checkpoint_revision",
-                "game_revision",
-                "room_revision",
-                "scenario_id",
-                "scenario_version",
-                "scenario_sha256",
-                "created_at_utc",
-                "updated_at_utc",
-                "payload_utf8",
-                "payload_sha256",
-                "payload_bytes"
-            ],
-            ["campaign_checkpoint_revisions"] =
-            [
-                "campaign_id",
-                "checkpoint_revision",
-                "room_id",
-                "schema_version",
-                "game_revision",
-                "room_revision",
-                "created_at_utc",
-                "updated_at_utc",
-                "payload_utf8",
-                "payload_sha256",
-                "payload_bytes"
-            ]
-        };
 
     private readonly CampaignPersistenceOptions _options;
     private readonly ILogger<SqliteCampaignCheckpointRepository>? _logger;
@@ -148,7 +96,7 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                     {
                         Id = 1,
                         SchemaVersion = CheckpointProtocol.StorageSchemaVersion,
-                        InitializedAtUtc = FormatUtc(DateTimeOffset.UtcNow)
+                        InitializedAtUtc = CampaignCheckpointStorageSupport.FormatUtc(DateTimeOffset.UtcNow)
                     });
                     await db.SaveChangesAsync(cancellationToken);
                     await transaction.CommitAsync(cancellationToken);
@@ -158,7 +106,7 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                 var schemaError = await ValidateExistingSchemaAsync(db, connection, transaction, existingTables, cancellationToken);
                 if (schemaError is not null)
                 {
-                    await TryRollbackAsync(transaction);
+                    await CampaignCheckpointStorageSupport.TryRollbackAsync(transaction);
                     return Fail<bool>(schemaError.Value);
                 }
 
@@ -194,30 +142,15 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
             return Fail<SavedCheckpointReceipt>(CheckpointErrorCode.OperationCancelled);
         }
 
-        if (envelope is null || expectedCheckpointRevision < 0)
+        if (envelope is null)
         {
             return Fail<SavedCheckpointReceipt>(CheckpointErrorCode.InvalidRequest);
         }
 
-        var encodedResult = CheckpointCodec.Encode(envelope);
+        var encodedResult = CampaignCheckpointStorageSupport.ValidateAndEncodeSave(envelope, expectedCheckpointRevision);
         if (!encodedResult.IsSuccess)
         {
             return Fail<SavedCheckpointReceipt>(encodedResult.Error!.Value, campaignId: envelope.CampaignId);
-        }
-
-        long expectedNextRevision;
-        try
-        {
-            expectedNextRevision = checked(expectedCheckpointRevision + 1);
-        }
-        catch (OverflowException)
-        {
-            return Fail<SavedCheckpointReceipt>(CheckpointErrorCode.InvalidRequest, campaignId: envelope.CampaignId);
-        }
-
-        if (envelope.CheckpointRevision != expectedNextRevision)
-        {
-            return Fail<SavedCheckpointReceipt>(CheckpointErrorCode.InvalidRequest, campaignId: envelope.CampaignId);
         }
 
         if (!File.Exists(_options.DatabasePath))
@@ -228,8 +161,8 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
         var encoded = encodedResult.Value!;
         var campaignIdKey = envelope.CampaignId.ToString("D");
         var roomIdKey = envelope.RoomId.ToString("D");
-        var createdAtText = FormatUtc(envelope.CreatedAtUtc);
-        var updatedAtText = FormatUtc(envelope.UpdatedAtUtc);
+        var createdAtText = CampaignCheckpointStorageSupport.FormatUtc(envelope.CreatedAtUtc);
+        var updatedAtText = CampaignCheckpointStorageSupport.FormatUtc(envelope.UpdatedAtUtc);
 
         for (var attempt = 0; attempt <= MaxBusyRetries; attempt++)
         {
@@ -252,7 +185,7 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                 var schemaError = await VerifySchemaReadyForOperationAsync(db, connection, transaction, cancellationToken);
                 if (schemaError is not null)
                 {
-                    await TryRollbackAsync(transaction);
+                    await CampaignCheckpointStorageSupport.TryRollbackAsync(transaction);
                     return Fail<SavedCheckpointReceipt>(schemaError.Value, campaignId: envelope.CampaignId);
                 }
 
@@ -264,45 +197,35 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                     if (existing is not null)
                     {
                         var existingRev = existing.CheckpointRevision;
-                        await TryRollbackAsync(transaction);
+                        await CampaignCheckpointStorageSupport.TryRollbackAsync(transaction);
                         return Fail<SavedCheckpointReceipt>(
                             CheckpointErrorCode.AlreadyExists,
                             existingRev,
                             envelope.CampaignId);
                     }
 
-                    db.CampaignCheckpoints.Add(new CampaignCheckpointEntity
-                    {
-                        CampaignId = campaignIdKey,
-                        RoomId = roomIdKey,
-                        SchemaVersion = envelope.SchemaVersion,
-                        CheckpointRevision = envelope.CheckpointRevision,
-                        GameRevision = envelope.GameRevision,
-                        RoomRevision = envelope.RoomRevision,
-                        ScenarioId = envelope.ScenarioRef?.ScenarioId,
-                        ScenarioVersion = envelope.ScenarioRef?.Version,
-                        ScenarioSha256 = envelope.ScenarioRef?.ContentSha256,
-                        CreatedAtUtc = createdAtText,
-                        UpdatedAtUtc = updatedAtText,
-                        PayloadUtf8 = encoded.ToByteArray(),
-                        PayloadSha256 = encoded.PayloadSha256,
-                        PayloadBytes = encoded.PayloadBytes
-                    });
+                    db.CampaignCheckpoints.Add(CampaignCheckpointStorageSupport.CreateLatestEntity(
+                        envelope,
+                        encoded,
+                        campaignIdKey,
+                        roomIdKey,
+                        createdAtText,
+                        updatedAtText));
                 }
                 else
                 {
                     if (existing is null)
                     {
-                        await TryRollbackAsync(transaction);
+                        await CampaignCheckpointStorageSupport.TryRollbackAsync(transaction);
                         return Fail<SavedCheckpointReceipt>(
                             CheckpointErrorCode.NotFound,
                             campaignId: envelope.CampaignId);
                     }
 
-                    var existingIntegrityError = VerifyStoredRowIntegrityQuick(existing);
+                    var existingIntegrityError = CampaignCheckpointStorageSupport.VerifyStoredRowIntegrityQuick(existing);
                     if (existingIntegrityError is not null)
                     {
-                        await TryRollbackAsync(transaction);
+                        await CampaignCheckpointStorageSupport.TryRollbackAsync(transaction);
                         return Fail<SavedCheckpointReceipt>(
                             existingIntegrityError.Value,
                             campaignId: envelope.CampaignId);
@@ -311,42 +234,29 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                     if (existing.CheckpointRevision != expectedCheckpointRevision)
                     {
                         var currentRevision = existing.CheckpointRevision;
-                        await TryRollbackAsync(transaction);
+                        await CampaignCheckpointStorageSupport.TryRollbackAsync(transaction);
                         return Fail<SavedCheckpointReceipt>(
                             CheckpointErrorCode.StaleCheckpointRevision,
                             currentRevision,
                             envelope.CampaignId);
                     }
 
-                    existing.RoomId = roomIdKey;
-                    existing.SchemaVersion = envelope.SchemaVersion;
-                    existing.CheckpointRevision = envelope.CheckpointRevision;
-                    existing.GameRevision = envelope.GameRevision;
-                    existing.RoomRevision = envelope.RoomRevision;
-                    existing.ScenarioId = envelope.ScenarioRef?.ScenarioId;
-                    existing.ScenarioVersion = envelope.ScenarioRef?.Version;
-                    existing.ScenarioSha256 = envelope.ScenarioRef?.ContentSha256;
-                    existing.CreatedAtUtc = createdAtText;
-                    existing.UpdatedAtUtc = updatedAtText;
-                    existing.PayloadUtf8 = encoded.ToByteArray();
-                    existing.PayloadSha256 = encoded.PayloadSha256;
-                    existing.PayloadBytes = encoded.PayloadBytes;
+                    CampaignCheckpointStorageSupport.ApplyLatestEntityUpdate(
+                        existing,
+                        envelope,
+                        encoded,
+                        roomIdKey,
+                        createdAtText,
+                        updatedAtText);
                 }
 
-                db.CampaignCheckpointRevisions.Add(new CampaignCheckpointRevisionEntity
-                {
-                    CampaignId = campaignIdKey,
-                    CheckpointRevision = envelope.CheckpointRevision,
-                    RoomId = roomIdKey,
-                    SchemaVersion = envelope.SchemaVersion,
-                    GameRevision = envelope.GameRevision,
-                    RoomRevision = envelope.RoomRevision,
-                    CreatedAtUtc = createdAtText,
-                    UpdatedAtUtc = updatedAtText,
-                    PayloadUtf8 = encoded.ToByteArray(),
-                    PayloadSha256 = encoded.PayloadSha256,
-                    PayloadBytes = encoded.PayloadBytes
-                });
+                db.CampaignCheckpointRevisions.Add(CampaignCheckpointStorageSupport.CreateRevisionEntity(
+                    envelope,
+                    encoded,
+                    campaignIdKey,
+                    roomIdKey,
+                    createdAtText,
+                    updatedAtText));
 
                 await db.SaveChangesAsync(cancellationToken);
 
@@ -366,15 +276,7 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                 await transaction.CommitAsync(cancellationToken);
 
                 return CheckpointOperationResult<SavedCheckpointReceipt>.Success(
-                    new SavedCheckpointReceipt(
-                        envelope.CampaignId,
-                        envelope.RoomId,
-                        envelope.CheckpointRevision,
-                        envelope.GameRevision,
-                        envelope.RoomRevision,
-                        encoded.PayloadSha256,
-                        encoded.PayloadBytes,
-                        envelope.UpdatedAtUtc));
+                    CampaignCheckpointStorageSupport.CreateSavedReceipt(envelope, encoded));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -448,7 +350,10 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                     return Fail<LoadedCampaignCheckpoint>(CheckpointErrorCode.NotFound, campaignId: campaignId);
                 }
 
-                return VerifyAndMaterializeLatestRow(row, campaignId);
+                var materialized = CampaignCheckpointStorageSupport.VerifyAndMaterializeLatestRow(row, campaignId);
+                return materialized.IsSuccess
+                    ? materialized
+                    : Fail<LoadedCampaignCheckpoint>(materialized.Error!.Value, campaignId: campaignId);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -523,7 +428,10 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                     return Fail<LoadedCampaignCheckpoint>(CheckpointErrorCode.NotFound, campaignId: campaignId);
                 }
 
-                return VerifyAndMaterializeRevisionRow(row, campaignId, checkpointRevision);
+                var materialized = CampaignCheckpointStorageSupport.VerifyAndMaterializeRevisionRow(row, campaignId, checkpointRevision);
+                return materialized.IsSuccess
+                    ? materialized
+                    : Fail<LoadedCampaignCheckpoint>(materialized.Error!.Value, campaignId: campaignId);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -612,7 +520,7 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                 for (var i = 0; i < rows.Count; i++)
                 {
                     var row = rows[i];
-                    var metadataRow = new CampaignMetadataRow(
+                    var metadataRow = new CampaignCheckpointStorageSupport.CampaignMetadataRow(
                         row.CampaignId,
                         row.RoomId,
                         row.SchemaVersion,
@@ -626,7 +534,7 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
                         row.UpdatedAtUtc,
                         row.PayloadSha256,
                         row.PayloadBytes);
-                    if (!TryParseMetadataRow(metadataRow, out var metadata) || metadata is null)
+                    if (!CampaignCheckpointStorageSupport.TryParseMetadataRow(metadataRow, out var metadata) || metadata is null)
                     {
                         return Fail<IReadOnlyList<CampaignCheckpointMetadata>>(CheckpointErrorCode.DataCorrupted);
                     }
@@ -788,15 +696,15 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
         HashSet<string> existingTables,
         CancellationToken cancellationToken)
     {
-        for (var i = 0; i < RequiredTables.Length; i++)
+        for (var i = 0; i < CampaignCheckpointStorageSupport.RequiredTables.Length; i++)
         {
-            if (!existingTables.Contains(RequiredTables[i]))
+            if (!existingTables.Contains(CampaignCheckpointStorageSupport.RequiredTables[i]))
             {
                 return CheckpointErrorCode.StorageSchemaIncompatible;
             }
         }
 
-        foreach (var pair in RequiredColumns)
+        foreach (var pair in CampaignCheckpointStorageSupport.RequiredColumns)
         {
             var actualColumns = await ReadTableColumnsAsync(connection, transaction, pair.Key, cancellationToken);
             for (var i = 0; i < pair.Value.Length; i++)
@@ -868,213 +776,6 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
         return columns;
     }
 
-    private static CheckpointErrorCode? VerifyStoredRowIntegrityQuick(CampaignCheckpointEntity row)
-    {
-        if (row.PayloadUtf8 is null
-            || row.PayloadUtf8.Length == 0
-            || row.PayloadBytes != row.PayloadUtf8.Length
-            || row.PayloadUtf8.Length > CheckpointProtocol.MaxPayloadBytes
-            || !CheckpointValidator.IsLowercaseHexSha256(row.PayloadSha256))
-        {
-            return CheckpointErrorCode.DataCorrupted;
-        }
-
-        var actualSha = CheckpointCodec.ComputeSha256Hex(row.PayloadUtf8);
-        if (!FixedTimeEqualsSha(actualSha, row.PayloadSha256))
-        {
-            return CheckpointErrorCode.DataCorrupted;
-        }
-
-        if (row.SchemaVersion != CheckpointProtocol.EnvelopeSchemaVersion)
-        {
-            return CheckpointErrorCode.UnsupportedSchemaVersion;
-        }
-
-        return null;
-    }
-
-    private CheckpointOperationResult<LoadedCampaignCheckpoint> VerifyAndMaterializeLatestRow(
-        CampaignCheckpointEntity row,
-        Guid expectedCampaignId)
-    {
-        if (row.PayloadUtf8 is null
-            || row.PayloadUtf8.Length == 0
-            || row.PayloadBytes != row.PayloadUtf8.Length)
-        {
-            return Fail<LoadedCampaignCheckpoint>(CheckpointErrorCode.DataCorrupted, campaignId: expectedCampaignId);
-        }
-
-        var decoded = CheckpointCodec.DecodeAndVerify(row.PayloadUtf8, row.PayloadSha256);
-        if (!decoded.IsSuccess)
-        {
-            return Fail<LoadedCampaignCheckpoint>(decoded.Error!.Value, campaignId: expectedCampaignId);
-        }
-
-        var envelope = decoded.Value!;
-        if (!string.Equals(row.CampaignId, expectedCampaignId.ToString("D"), StringComparison.Ordinal)
-            || envelope.CampaignId != expectedCampaignId
-            || !string.Equals(row.RoomId, envelope.RoomId.ToString("D"), StringComparison.Ordinal)
-            || row.SchemaVersion != envelope.SchemaVersion
-            || row.CheckpointRevision != envelope.CheckpointRevision
-            || row.GameRevision != envelope.GameRevision
-            || row.RoomRevision != envelope.RoomRevision
-            || !string.Equals(row.CreatedAtUtc, FormatUtc(envelope.CreatedAtUtc), StringComparison.Ordinal)
-            || !string.Equals(row.UpdatedAtUtc, FormatUtc(envelope.UpdatedAtUtc), StringComparison.Ordinal)
-            || !ScenarioMetadataMatches(row.ScenarioId, row.ScenarioVersion, row.ScenarioSha256, envelope.ScenarioRef))
-        {
-            return Fail<LoadedCampaignCheckpoint>(CheckpointErrorCode.DataCorrupted, campaignId: expectedCampaignId);
-        }
-
-        return CheckpointOperationResult<LoadedCampaignCheckpoint>.Success(
-            new LoadedCampaignCheckpoint(envelope, row.PayloadSha256, row.PayloadBytes));
-    }
-
-    private CheckpointOperationResult<LoadedCampaignCheckpoint> VerifyAndMaterializeRevisionRow(
-        CampaignCheckpointRevisionEntity row,
-        Guid expectedCampaignId,
-        long expectedRevision)
-    {
-        if (row.PayloadUtf8 is null
-            || row.PayloadUtf8.Length == 0
-            || row.PayloadBytes != row.PayloadUtf8.Length)
-        {
-            return Fail<LoadedCampaignCheckpoint>(CheckpointErrorCode.DataCorrupted, campaignId: expectedCampaignId);
-        }
-
-        var decoded = CheckpointCodec.DecodeAndVerify(row.PayloadUtf8, row.PayloadSha256);
-        if (!decoded.IsSuccess)
-        {
-            return Fail<LoadedCampaignCheckpoint>(decoded.Error!.Value, campaignId: expectedCampaignId);
-        }
-
-        var envelope = decoded.Value!;
-        if (!string.Equals(row.CampaignId, expectedCampaignId.ToString("D"), StringComparison.Ordinal)
-            || envelope.CampaignId != expectedCampaignId
-            || row.CheckpointRevision != expectedRevision
-            || envelope.CheckpointRevision != expectedRevision
-            || !string.Equals(row.RoomId, envelope.RoomId.ToString("D"), StringComparison.Ordinal)
-            || row.SchemaVersion != envelope.SchemaVersion
-            || row.GameRevision != envelope.GameRevision
-            || row.RoomRevision != envelope.RoomRevision
-            || !string.Equals(row.CreatedAtUtc, FormatUtc(envelope.CreatedAtUtc), StringComparison.Ordinal)
-            || !string.Equals(row.UpdatedAtUtc, FormatUtc(envelope.UpdatedAtUtc), StringComparison.Ordinal))
-        {
-            return Fail<LoadedCampaignCheckpoint>(CheckpointErrorCode.DataCorrupted, campaignId: expectedCampaignId);
-        }
-
-        return CheckpointOperationResult<LoadedCampaignCheckpoint>.Success(
-            new LoadedCampaignCheckpoint(envelope, row.PayloadSha256, row.PayloadBytes));
-    }
-
-    private static bool ScenarioMetadataMatches(
-        string? scenarioId,
-        int? scenarioVersion,
-        string? scenarioSha256,
-        CheckpointScenarioRef? scenarioRef)
-    {
-        if (scenarioRef is null)
-        {
-            return scenarioId is null && !scenarioVersion.HasValue && scenarioSha256 is null;
-        }
-
-        return string.Equals(scenarioId, scenarioRef.ScenarioId, StringComparison.Ordinal)
-            && scenarioVersion == scenarioRef.Version
-            && string.Equals(scenarioSha256, scenarioRef.ContentSha256, StringComparison.Ordinal);
-    }
-
-    private static bool TryParseMetadataRow(
-        CampaignMetadataRow row,
-        out CampaignCheckpointMetadata? metadata)
-    {
-        metadata = null;
-        if (!TryParseCanonicalGuid(row.CampaignId, out var campaignId)
-            || !TryParseCanonicalGuid(row.RoomId, out var roomId)
-            || campaignId == Guid.Empty
-            || roomId == Guid.Empty
-            || campaignId == roomId
-            || row.CheckpointRevision <= 0
-            || row.GameRevision <= 0
-            || row.RoomRevision <= 0
-            || row.PayloadBytes is <= 0 or > CheckpointProtocol.MaxPayloadBytes
-            || !CheckpointValidator.IsLowercaseHexSha256(row.PayloadSha256)
-            || !TryParseUtc(row.CreatedAtUtc, out var createdAtUtc)
-            || !TryParseUtc(row.UpdatedAtUtc, out var updatedAtUtc)
-            || updatedAtUtc < createdAtUtc)
-        {
-            return false;
-        }
-
-        CheckpointScenarioRef? scenarioRef = null;
-        var hasAnyScenario = row.ScenarioId is not null || row.ScenarioVersion.HasValue || row.ScenarioSha256 is not null;
-        if (hasAnyScenario)
-        {
-            if (row.ScenarioId is null || !row.ScenarioVersion.HasValue || row.ScenarioSha256 is null)
-            {
-                return false;
-            }
-
-            var candidate = new CheckpointScenarioRef(row.ScenarioId, row.ScenarioVersion.Value, row.ScenarioSha256);
-            if (!CheckpointValidator.IsValidScenarioRef(candidate))
-            {
-                return false;
-            }
-
-            scenarioRef = candidate;
-        }
-
-        metadata = new CampaignCheckpointMetadata(
-            campaignId,
-            roomId,
-            row.SchemaVersion,
-            row.CheckpointRevision,
-            row.GameRevision,
-            row.RoomRevision,
-            scenarioRef,
-            createdAtUtc,
-            updatedAtUtc,
-            row.PayloadSha256,
-            row.PayloadBytes);
-        return true;
-    }
-
-    private static bool TryParseCanonicalGuid(string? text, out Guid value)
-    {
-        value = Guid.Empty;
-        return !string.IsNullOrEmpty(text)
-            && Guid.TryParseExact(text, "D", out value)
-            && string.Equals(text, value.ToString("D"), StringComparison.Ordinal);
-    }
-
-    private static bool TryParseUtc(string? text, out DateTimeOffset value)
-    {
-        value = default;
-        return !string.IsNullOrEmpty(text)
-            && DateTimeOffset.TryParseExact(
-                text,
-                "O",
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.RoundtripKind,
-                out value)
-            && value.Offset == TimeSpan.Zero;
-    }
-
-    private static string FormatUtc(DateTimeOffset timestamp) =>
-        timestamp.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
-
-    private static bool FixedTimeEqualsSha(string left, string right)
-    {
-        if (left.Length != CheckpointProtocol.Sha256HexLength || right.Length != CheckpointProtocol.Sha256HexLength)
-        {
-            return false;
-        }
-
-        Span<byte> leftBytes = stackalloc byte[CheckpointProtocol.Sha256HexLength];
-        Span<byte> rightBytes = stackalloc byte[CheckpointProtocol.Sha256HexLength];
-        Encoding.ASCII.GetBytes(left, leftBytes);
-        Encoding.ASCII.GetBytes(right, rightBytes);
-        return CryptographicOperations.FixedTimeEquals(leftBytes, rightBytes);
-    }
-
     private static SqliteException? FindSqliteException(Exception ex)
     {
         var current = ex;
@@ -1113,60 +814,12 @@ internal sealed class SqliteCampaignCheckpointRepository : ICampaignCheckpointRe
         return CheckpointErrorCode.StorageUnavailable;
     }
 
-    private static async Task TryRollbackAsync(DbTransaction transaction)
-    {
-        try
-        {
-            await transaction.RollbackAsync(CancellationToken.None);
-        }
-        catch (Exception)
-        {
-            // Rollback failure must never mask the primary fixed error or leak raw storage details.
-        }
-    }
-
     private static Task DelayForBusyRetryAsync(int attempt, CancellationToken cancellationToken) =>
         Task.Delay(15 * (attempt + 1), cancellationToken);
 
     private CheckpointOperationResult<T> Fail<T>(
         CheckpointErrorCode error,
         long? currentCheckpointRevision = null,
-        Guid? campaignId = null)
-    {
-        // Log only fixed safe codes and structural IDs; never log payloads, secrets, paths, or exception text.
-        if (_logger is not null)
-        {
-            var wireCode = CheckpointErrorCodes.ToWireCode(error);
-            if (campaignId.HasValue && campaignId.Value != Guid.Empty)
-            {
-                _logger.LogWarning(
-                    "Campaign persistence operation failed with code {ErrorCode} for campaign {CampaignId}.",
-                    wireCode,
-                    campaignId.Value);
-            }
-            else
-            {
-                _logger.LogWarning(
-                    "Campaign persistence operation failed with code {ErrorCode}.",
-                    wireCode);
-            }
-        }
-
-        return CheckpointOperationResult<T>.Failure(error, currentCheckpointRevision);
-    }
-
-    private sealed record CampaignMetadataRow(
-        string CampaignId,
-        string RoomId,
-        int SchemaVersion,
-        long CheckpointRevision,
-        long GameRevision,
-        long RoomRevision,
-        string? ScenarioId,
-        int? ScenarioVersion,
-        string? ScenarioSha256,
-        string CreatedAtUtc,
-        string UpdatedAtUtc,
-        string PayloadSha256,
-        int PayloadBytes);
+        Guid? campaignId = null) =>
+        CampaignCheckpointStorageSupport.Fail<T>(_logger, error, currentCheckpointRevision, campaignId);
 }
