@@ -10,6 +10,12 @@ using Trpg.Multiplayer.Api.Characters;
 using Trpg.Multiplayer.Api.Scenario;
 using Trpg.Multiplayer.Api.Persistence;
 
+if (args.Length > 0 && string.Equals(args[0], CheckpointMigrationCli.CommandName, StringComparison.Ordinal))
+{
+    Environment.ExitCode = await CheckpointMigrationCli.RunFromProcessAsync(args[1..]);
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSignalR();
 builder.Services.AddSecureAiTransport();
