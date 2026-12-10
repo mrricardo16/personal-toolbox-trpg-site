@@ -274,7 +274,7 @@ Credential reference
 
 初始目标支持 DeepSeek + configurable OpenAI-compatible endpoint/model。
 
-MUST NOT 预先建立复杂 provider plugin marketplace。
+每场战役固定生成式 KP provider/model/人格；禁止自动跨模型路由。房主明确迁移时记录配置版本。MUST NOT 预先建立复杂 provider plugin marketplace。
 
 Server 接收自定义 outbound endpoint 时必须处理 SSRF/security boundary。具体 allowlist policy 是 implementation/security decision，当前未最终定稿。
 
@@ -282,17 +282,13 @@ Server 接收自定义 outbound endpoint 时必须处理 SSRF/security boundary�
 
 # 10. Persistence
 
-## Phase 1
+Phase 1 的 Memory Only 是历史阶段决策；Phase 5 已交付（`de9fad9`），其 EF Core + SQLite 检查点实现继续完整保留。
 
-`FINAL DECISION`
+`FINAL DIRECTION`（2026-12-07；Phase 6A 技术验收全部通过于 `3563c39`，交付候选待合入/推送）：Phase 6A 正式数据库为 PostgreSQL + pgvector，使用 EF Core/Npgsql。截至 `2026-12-09`（基线 `3563c39`），Phase 6A 全部技术验收项均已通过本地独立 DC 门禁：显式 opt-in 的 PostgreSQL 18.4 检查点持久层（生产依赖保持 `Npgsql 8.0.9`、`Npgsql.EntityFrameworkCore.PostgreSQL 8.0.0`、`Microsoft.EntityFrameworkCore.Sqlite 8.0.10` 不变，严格隔离专用非 `public` Schema）、离线只读无损迁移 CLI（`migrate-checkpoints`）、双库 `pg_dump`/`pg_restore` 与真实浏览器恢复验收（15/15 合成 AI），以及原生 `pgvector 1.0.0`（commit `5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc`，`vector.dll` SHA-256 `F925BD887A3A879E18D59DBE97B816E6922E1888C00C93EEA248A45E4AF8ECD2`）与 `.NET` / EF Core 8 兼容探测（仅测试项目锁定 `Pgvector 0.3.2` / `Pgvector.EntityFrameworkCore 0.2.2`，后端去重 1167/1167、前端 177/177 + 构建通过，详见 `reports/phase-6a-*.md`）。正常 SQLite / PostgreSQL 启动与检查点存储均不依赖 `pgvector`；SQLite 与无持久化默认模式继续保留；本机既有 `5432` 服务保持 `Running` 未受影响，临时隔离集群已清理，尚未迁移真实在线战役，亦未落地 RAG 业务表或嵌入模型。待 Phase 6A 正式合入并推送交付后，下一步启动 Phase 6B 本地检索基础设施。权威状态、checkpoint、事件流水与 RAG 派生索引严格分离；事件/状态提交维持 revision、事务和幂等约束。临时连接和队列可继续保留内存。密钥不得进入存档、索引、日志或客户端。
 
-- Room：Memory Only；
-- Credential：Memory Only；
-- Database：不引入；
-- Redis：不引入；
-- Server restart 清空 Room/Credential 可接受。
+知识域分为规则、模组、战役记忆；本地 Embedding、中文关键词检索及混合检索按实测选型；原始文档和事件可用于重建索引。检索按 campaign、模组版本及知识权限隔离。不得让 LLM 或 RAG 直接更新权威状态。
 
-何时引入 persistent DB / Redis / scale-out：`OPEN QUESTION`，必须由真实需求驱动。
+不引入 Redis、独立向量数据库或多实例架构作为当前默认方案。
 
 ---
 
@@ -300,28 +296,13 @@ Server 接收自定义 outbound endpoint 时必须处理 SSRF/security boundary�
 
 ## Single Player
 
-继续：`src + build -> outputs/trpg-dm-assistant.html`。
+继续：`src + build -> outputs/trpg-dm-assistant.html`，保持独立发布和回归。
 
-## Multiplayer MVP
+## 私有 Multiplayer
 
-`CURRENT DIRECTION`
+目标形态（未来 Phase 10 朋友自托管交付）：房主电脑或私有服务器运行模块化单体 ASP.NET Core + SignalR + Vue dist、PostgreSQL/pgvector 和本地 Embedding；生成式 LLM 通过云端 BYOK API，单战役固定模型。Docker Compose 或等效一键启动，持久卷与备份恢复；朋友使用浏览器和受控 HTTPS/私有网络加入。
 
-```text
-Internet
-  ↓
-HTTPS
-  ↓
-ASP.NET Core single process / instance
-  ├─ Vue dist
-  ├─ /api/*
-  └─ /hubs/room
-```
-
-## Sites
-
-`FINAL DECISION`：ChatGPT Sites 不作为 authoritative Multiplayer Server。
-
-`OPEN QUESTION`：未来是否用于 landing/demo/frontend hosting/prototype。
+当前交付边界：已提供本机与受控局域网运行指引（见根目录 `README.md`；**后续新增环境依赖、端口、配置、安装或验证步骤必须同步维护至根目录 `README.md`**），生产级反向代理、TLS/HTTPS 与一键部署包装尚未正式交付，不宣称公网暴露就绪。ChatGPT Sites 不作为 authoritative Multiplayer Server。当前不建设公共平台或多实例集群。
 
 ---
 
@@ -361,7 +342,7 @@ Parity verification
 
 # 14. Explicit Non-Goals
 
-当前 MUST NOT 默认引入：PostgreSQL、Redis、Azure SignalR、Kubernetes、Accounts、OAuth、Matchmaking、Billing、Cloud Save、full gameplay migration、full AI KP Multiplayer、full Vue rewrite of Single Player。
+Phase 5 已交付（`de9fad9`）；Phase 6A 全部技术验收项已在基线 `3563c39` 全部通过（PASS），当前处于交付候选待合入/推送状态（尚未推送至远程仓库），在 Phase 6A 正式交付完成前不提前启动 Phase 6B/6C（本地 RAG / Embedding / 知识库）。当前产品聚焦固定朋友群体自托管，不默认引入 Redis、Azure SignalR、Kubernetes、Accounts、OAuth、Matchmaking、Billing、Cloud Save、真人 KP、社区或全量重写 Single Player。
 
 ## HP / Damage Migration Boundary
 

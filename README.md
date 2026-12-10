@@ -1,3 +1,453 @@
+# TRPG AI 主持助手（单人版 v1.6.10 & 多人联机自托管版）
+
+本仓库同时包含两个清晰隔离的产品入口：
+
+1. **单人版（Single Player v1.6.10，稳定正式单文件成品）**：唯一正式入口为 [outputs/trpg-dm-assistant.html](outputs/trpg-dm-assistant.html)。**无需安装任何服务端、数据库或运行时依赖**，直接用现代浏览器双击打开即可体验创角与预设剧本前情提要；继续 AI 叙事时，按需在页面填写自己的兼容 API Key 即可。完整单人版说明与历代更新记录保留在本文档后半部分（[跳转至单人版 v1.6.10 原文说明](#trpg-ai-主持助手-v1610)）。
+2. **多人联机版（Multiplayer — Vue 3 + ASP.NET Core 8 + SignalR）**：面向固定朋友群体自托管的服务器权威联机版本（后端位于 `multiplayer/server/`，前端位于 `multiplayer/client/`）。支持**默认纯内存无持久化**、**内置 SQLite 检查点持久化**，以及 **Phase 6A 显式启用的 PostgreSQL 18.4 检查点持久化与离线迁移**。
+
+> **当前交付状态说明（验收技术基线 `3563c39`，交付候选待合入与推送）**：Phase 5 已交付（`de9fad9`）；**Phase 6A 全部技术验收项已在基线 `3563c39` 全部通过（PASS）**——包括 PostgreSQL 18.4 检查点持久层兼容（`207cb91`）、SQLite→PostgreSQL 无损离线迁移 CLI（`17fa71f`）、真实浏览器迁移与双库备份恢复验收（`82eef76`）以及 `pgvector 1.0.0` + `.NET`/EF Core 8 测试侧兼容探测（`3563c39`）。最新独立 DC 门禁实测：后端去重 **1167/1167 项通过**（离线 `1146` 通过/`21` 真实库跳过；隔离真实持久层 `80/80` 通过，含 `17` 项 PG 检查点/迁移 + `4` 项真实向量探测）、前端 **177/177 项通过 + 生产构建通过**、浏览器端到端 **15/15 断言通过**（确定性合成 AI 网关，未调用外部真实大模型）。本机既有 `5432` PostgreSQL 服务全程保持 `Running` 且未受影响，临时隔离集群已停止清理；尚未迁移任何真实在线战役，亦未落地任何 RAG 业务表或嵌入模型。**当前仅为 Phase 6A 交付候选，尚待父级评审、合入主分支并推送远端（尚未宣称远端已推送）**；正式交付完成后下一步进入 **Phase 6B**（本地检索基础设施）。产品范围继续聚焦固定朋友群体自托管，社区、公开匹配、真人 KP 与平台功能继续暂缓，**当前不宣称已具备公网/生产级部署能力**。
+
+## 目录导航
+
+- [1. 运行环境与依赖总览（新机器从零准备）](#1-运行环境与依赖总览新机器从零准备)
+- [2. 核心软件安装与官方下载](#2-核心软件安装与官方下载)
+- [3. PostgreSQL 18.4 专用库/账号/Schema 准备与 pgvector 1.0.0 说明](#3-postgresql-184-专用库账号schema-准备与-pgvector-100-说明)
+- [4. 多人联机版：安装依赖、持久化配置与双终端启动](#4-多人联机版安装依赖持久化配置与双终端启动)
+- [5. 局域网（LAN）朋友联机与安全边界](#5-局域网lan朋友联机与安全边界)
+- [6. SQLite → PostgreSQL 离线迁移与停服备份/恢复](#6-sqlite--postgresql-离线迁移与停服备份恢复)
+- [7. 本地测试、门控验证与脱敏验收证据](#7-本地测试门控验证与脱敏验收证据)
+- [8. Linux 环境参考（未实测）](#8-linux-环境参考未实测)
+- [9. 单人版 v1.6.10 原文说明与完整历史记录](#trpg-ai-主持助手-v1610)
+
+---
+
+## 1. 运行环境与依赖总览（新机器从零准备）
+
+不同使用场景所需的环境完全分层，**不必为用不到的场景提前安装重型组件**：
+
+| 场景 | 组件 | 版本 / 实测情况 | 是否必需 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **单人版游玩** | 现代浏览器（Chrome / Edge 等） | 任意现代版本 | 必需 | 直接双击打开 [outputs/trpg-dm-assistant.html](outputs/trpg-dm-assistant.html)，无任何服务端/数据库依赖；AI 叙事按需自备兼容 API Key |
+| **多人版（全栈必需）** | 操作系统与架构 | **Windows x64**（已实测） | 必需 | Linux 标准步骤见第 8 节（未实测）；不要求 Docker |
+| **多人版（全栈必需）** | Git | 任意现行 64 位版本 | 必需 | 克隆代码与子模块/源码编译拉取 |
+| **多人版（后端必需）** | .NET SDK（`>= 9.0.200`）+ ASP.NET Core 8 Runtime | 项目目标框架仍为 `net8.0`；已实测 **`.NET SDK 10.0.302` + 受支持/最新补丁版 ASP.NET Core 8 Runtime（`8.0.x`）** | 必需 | 微软官方从 **`.NET SDK 9.0.200`** 起支持 `.slnx` 解决方案文件（[官方说明](https://learn.microsoft.com/zh-cn/dotnet/core/compatibility/sdk/10.0/dotnet-new-sln-slnx-default)）；**`.NET 10 Runtime` 不能替代 `ASP.NET Core 8 Runtime`**。若机器仅安装 `.NET 8 SDK`，请改用显式 `.csproj` 命令（未在纯 `.NET 8 SDK` 环境实测）。生产项目仅锁定 `EF Core Sqlite 8.0.10`、`Npgsql 8.0.9`、`Npgsql.EntityFrameworkCore.PostgreSQL 8.0.0` |
+| **多人版（前端必需）** | Node.js & npm | 已实测 **Node `24.15.0` / npm `11.12.1`**（CI 为 Node 24） | 必需 | 通过 `npm ci` 精确安装 `vue 3.5.41`、`vite 8.2.1`、`@microsoft/signalr 10.0.11`（单人版源码构建与回归测试也使用 Node） |
+| **检查点持久化（可选 A）** | SQLite | 随 `Microsoft.EntityFrameworkCore.Sqlite 8.0.10` 嵌入式自带 | 按需 | **无需安装或启动独立数据库服务**，仅需设置本地绝对文件路径 |
+| **检查点持久化（可选 B）** | PostgreSQL 18.4 | 服务端 + 客户端工具（`pg_ctl` / `initdb` / `psql` / `pg_dump` / `pg_restore`） | 按需（opt-in） | 仅启用 PostgreSQL 持久化、离线迁移或备份/恢复演练时需要；常规检查点运行**不要求** `pgvector` |
+| **仅测试侧向量探测依赖** | `Pgvector 0.3.2`、`Pgvector.EntityFrameworkCore 0.2.2` | 仅声明于 `Trpg.Multiplayer.Api.Tests.csproj` | **仅测试需要** | 仅用于 `PgvectorCompatibilityProbeTests`；**未加入生产项目 `Trpg.Multiplayer.Api.csproj`**，不影响常规 SQLite / PostgreSQL 服务启动 |
+| **仅编译 pgvector 扩展时** | Visual Studio 2026 C++ 编译器 + Windows SDK `10.0.26100` | Windows x64 原生源码编译 | **仅编译扩展需要** | 普通运行/开发/检查点存储**完全不需要**；仅在自行源码编译 `pgvector 1.0.0` 时需要 |
+| **测试探测 / 未来 RAG 预留扩展** | `pgvector` `1.0.0` | tag `v1.0.0`（commit `5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc`） | **当前生产检查点不需要** | 已在 Windows x64 PostgreSQL 18.4 编译安装并通过 `.NET` / EF Core 8 兼容探测验收（`3563c39`）；当前仅用于测试探测与未来 Phase 6B/6C RAG，尚未落地任何 RAG 业务表 |
+| **仅运行浏览器验收测试时** | Google Chrome + 独立目录安装的 Playwright | 外部独立目录 `npm install playwright` | **仅浏览器测试需要** | 日常启动游玩**不需要**；勿将 Playwright 安装进 `multiplayer/client` 业务依赖 |
+| **当前阶段明确不需要** | BGE-M3、Python、Docker、Redis、独立向量数据库 | — | **不需要** | 当前阶段未实施 RAG 业务或 Embedding 选型，**无需额外安装 Python、BGE-M3、Docker 或 Redis** |
+
+### 1.1 依赖分层与后续文档同步维护规则
+
+- **实际运行时依赖（生产必需/按需）**：现代浏览器（单人版唯一必需）；多人联机版需要 Windows x64（Linux 参考见第 8 节）、Git、受支持/最新补丁版 **ASP.NET Core 8 Runtime**（开发构建推荐 `.NET SDK 10.0.302`）、Node.js 24 / npm；检查点持久化按需二选一（嵌入式 SQLite 或外部 PostgreSQL 18.4）。生产后端 `Trpg.Multiplayer.Api.csproj` 依赖保持未变，正常 SQLite / PostgreSQL 启动完全不要求 `pgvector`。
+- **仅测试与扩展构建依赖**：`Pgvector 0.3.2` / `Pgvector.EntityFrameworkCore 0.2.2` 仅存在于测试项目；Google Chrome + 仓库外独立目录 Playwright 仅用于浏览器验收；Visual Studio 2026 C++ 编译器 + Windows SDK `10.0.26100` 仅用于从源码编译 Windows 原生 `pgvector 1.0.0`。
+- **未来 Phase 6B/6C（RAG）依赖（尚未落地）**：生产数据库启用 `pgvector`、本地 Embedding（如候选 `BGE-M3`）及可能的 Python 运行环境均属于未来 Phase 6B/6C 范围，当前不得提前安装或混入生产依赖。
+- **后续文档维护强制规则**：今后任何新增或变更的**环境依赖、监听端口、配置项/环境变量、软件安装步骤或门控验证命令**，**必须同步维护更新本根目录 `README.md`**，确保新机器可据此完整复现，不得仅记录在阶段报告或子文档中。
+
+---
+
+## 2. 核心软件安装与官方下载
+
+以下示例以 **Windows x64（PowerShell）** 为准；也可直接通过官方安装包安装（安装完成后请重开终端使 `PATH` 生效）：
+
+1. **Git**
+   - 官方下载：<https://git-scm.com/downloads>
+   - 安装命令：`winget install --id Git.Git -e`
+2. **.NET SDK（推荐已实测的 `10.0.302` / 须 `>= 9.0.200` 以支持 `.slnx`）+ 受支持/最新补丁版 ASP.NET Core 8 Runtime**
+   - 官方 `.slnx` 兼容说明：<https://learn.microsoft.com/zh-cn/dotnet/core/compatibility/sdk/10.0/dotnet-new-sln-slnx-default>（微软官方从 **`.NET SDK 9.0.200`** 起支持 `.slnx` 解决方案文件）
+   - 官方下载：
+     - .NET 10 SDK（已实测 `10.0.302`）：<https://dotnet.microsoft.com/download/dotnet/10.0>
+     - ASP.NET Core 8 Runtime（请安装受支持的最新 `8.0.x` 安全补丁版）：<https://dotnet.microsoft.com/download/dotnet/8.0>
+   - 安装命令示例：
+     ```powershell
+     winget install --id Microsoft.DotNet.SDK.10 -e
+     winget install --id Microsoft.DotNet.AspNetCore.8 -e
+     ```
+   - **重要说明**：
+     - 后端服务端与测试项目的目标框架均固定为 **`net8.0`**。**`.NET 10 Runtime` 不能替代 `ASP.NET Core 8 Runtime`**，运行 `net8.0` 服务端或测试时必须具备 `ASP.NET Core 8 Runtime`（可通过 `dotnet --list-runtimes` 确认存在 `Microsoft.AspNetCore.App 8.0.x`）。
+     - 若新机器仅安装了 **`.NET 8 SDK`**（不包含 `.slnx` 支持），请勿对 `Trpg.Multiplayer.slnx` 执行 `dotnet` 命令，改用第 4.1 与第 7.3 节给出的显式 `.csproj` 命令；**本仓库未在仅安装 `.NET 8 SDK` 的纯 8-only 环境中实测，此处不宣称已实测通过**。
+3. **Node.js 24 & npm**
+   - 官方下载：<https://nodejs.org/>
+   - 安装命令：`winget install --id OpenJS.NodeJS -e`（请确认版本为 Node 24.x，已实测 `Node 24.15.0` / `npm 11.12.1`）
+4. **PostgreSQL 18.4（仅启用 PostgreSQL 持久化或运行 PG 测试/迁移时安装）**
+   - 官方下载：<https://www.postgresql.org/download/windows/> （EDB Windows 安装包：<https://www.enterprisedb.com/downloads/postgres-postgresql-downloads>）
+   - 安装命令：`winget install --id PostgreSQL.PostgreSQL.18 -e`
+   - 确保安装包含服务端与命令行工具目录 `<PG_BIN_DIR>`（典型默认路径如 `C:\Program Files\PostgreSQL\18\bin`，内含 `pg_ctl.exe`、`initdb.exe`、`psql.exe`、`pg_dump.exe`、`pg_restore.exe`）。
+5. **仅浏览器验收测试需要：Google Chrome + 独立目录 Playwright**
+   - Chrome 官方下载：<https://www.google.com/chrome/>（典型路径 `<CHROME_PATH>` 如 `C:\Program Files\Google\Chrome\Application\chrome.exe`）。
+   - 在**仓库外单独的测试工具目录**安装 Playwright（**不要求**特定盘符，也不要安装到 `multiplayer/client` 中以免改动锁文件）：
+     ```powershell
+     New-Item -ItemType Directory -Force -Path "<test-tools-dir>" | Out-Null
+     Set-Location "<test-tools-dir>"
+     npm init -y
+     npm install playwright
+     ```
+     后续运行浏览器验收脚本时，通过 `--playwright-path "<test-tools-dir>/node_modules/playwright"`（或环境变量 `PLAYWRIGHT_PATH`）传入即可。
+
+### 环境自检命令
+
+```powershell
+git --version
+dotnet --info
+node -v
+npm -v
+
+# 若安装了 PostgreSQL 18.4，可核对客户端工具（可替换为你的 <PG_BIN_DIR>）
+& "<PG_BIN_DIR>\psql.exe" --version
+& "<PG_BIN_DIR>\pg_dump.exe" --version
+& "<PG_BIN_DIR>\pg_restore.exe" --version
+```
+
+---
+
+## 3. PostgreSQL 18.4 专用库/账号/Schema 准备与 pgvector 1.0.0 说明
+
+### 3.1 专用数据库、账号与非 `public` Schema 初始化
+
+联机服务端与离线迁移工具**绝不会自动建库、建 Schema，也拒绝向 `public`、`pg_*` 或 `information_schema` 写入**（用于保护同一实例上的其他数据库与默认 Schema）。请由管理员在专用数据库内预先创建应用账号和专用空 Schema（以下所有名称和密码均为占位符，请替换为强随机密码）：
+
+```powershell
+# 凭证仅通过环境变量传递给 psql，不要在命令行直接拼接明文密码
+$env:PGHOST = "127.0.0.1"
+$env:PGPORT = "<pg_port>"         # 如自托管专用库端口；自动化测试严禁使用 5432
+$env:PGUSER = "<pg_admin_user>"   # 如 postgres
+$env:PGPASSWORD = "<pg_admin_password>"
+$env:PGDATABASE = "postgres"
+
+# 1. 创建专用应用账号与独立数据库
+& "<PG_BIN_DIR>\psql.exe" -v ON_ERROR_STOP=1 -c "CREATE ROLE <app_user> LOGIN PASSWORD '<strong_password>';"
+& "<PG_BIN_DIR>\psql.exe" -v ON_ERROR_STOP=1 -c "CREATE DATABASE <trpg_db> OWNER <app_user>;"
+
+# 2. 在独立数据库内创建专用非 public Schema 并授予最小权限
+$env:PGDATABASE = "<trpg_db>"
+& "<PG_BIN_DIR>\psql.exe" -v ON_ERROR_STOP=1 -c "CREATE SCHEMA <trpg_schema> AUTHORIZATION <app_user>;"
+& "<PG_BIN_DIR>\psql.exe" -v ON_ERROR_STOP=1 -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC;"
+& "<PG_BIN_DIR>\psql.exe" -v ON_ERROR_STOP=1 -c "GRANT CONNECT ON DATABASE <trpg_db> TO <app_user>;"
+& "<PG_BIN_DIR>\psql.exe" -v ON_ERROR_STOP=1 -c "GRANT USAGE, CREATE ON SCHEMA <trpg_schema> TO <app_user>;"
+
+# 清理管理员环境变量
+Remove-Item Env:PGHOST, Env:PGPORT, Env:PGUSER, Env:PGPASSWORD, Env:PGDATABASE -ErrorAction SilentlyContinue
+```
+
+> **安全提醒**：连接串与数据库密码只能通过环境变量（或受控私有本地配置文件）注入，**严禁**写入仓库源码、提交到 Git 或通过迁移 CLI 命令行参数传递。
+
+### 3.2 `pgvector 1.0.0`（Windows x64 编译安装与当前边界）
+
+- **当前是否必需**：**否**。当前普通战役检查点存储（3 张标准关系表）与正常 SQLite / PostgreSQL 启动均**完全不依赖 `pgvector`**；`pgvector` 当前仅用于测试侧兼容性探测，并作为后续 **Phase 6B/6C 本地知识库与向量检索（RAG）** 的前置底座。当前阶段同样**不需要**安装 BGE-M3 或 Python。
+- **仅编译扩展所需的构建工具**：Windows x64 官方源码编译已实测通过 **Visual Studio 2026 C++ 编译器（Desktop development with C++）+ Windows SDK `10.0.26100`**（官方下载：<https://visualstudio.microsoft.com/downloads/>）。不编译扩展时无需安装 Visual Studio。
+- **官方源码与实测产物**：
+  - 仓库：<https://github.com/pgvector/pgvector.git>
+  - Tag：`v1.0.0`
+  - Commit：`5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc`
+  - 已安装原生 `vector.dll` SHA-256：`F925BD887A3A879E18D59DBE97B816E6922E1888C00C93EEA248A45E4AF8ECD2`
+- **Windows x64 编译安装步骤**（需以管理员权限在 `cmd.exe` 中执行，使用通用路径占位符）：
+  ```cmd
+  git clone --branch v1.0.0 https://github.com/pgvector/pgvector.git "<pgvector-src-dir>"
+  cd /d "<pgvector-src-dir>"
+  git rev-parse HEAD
+  rem 核对输出为 5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc
+
+  call "<VS_INSTALL_DIR>\VC\Auxiliary\Build\vcvars64.bat"
+  set "PGROOT=<PG_INSTALL_DIR>"
+  nmake /F Makefile.win
+  nmake /F Makefile.win install
+  ```
+  安装成功后会将 `vector.dll`、`vector.control` 及版本 SQL 脚本部署到 `<PG_INSTALL_DIR>\lib` 与 `<PG_INSTALL_DIR>\share\extension`。
+- **安全启用原则**：必须由数据库管理员**仅在专属于本项目的独立数据库**（或运行测试探测时的独立环回非 `5432` 一次性测试数据库）中预先执行：
+  ```sql
+  CREATE EXTENSION IF NOT EXISTS vector;
+  ```
+  **严禁**在已有共享数据库、默认 `5432` 共享服务测试实例或系统默认数据库（`postgres` / `template0` / `template1`）中启用该扩展；测试代码本身绝不执行 `CREATE EXTENSION` / `DROP EXTENSION`。
+- **当前验证状态（基线 `3563c39`）**：Windows x64 下 PostgreSQL 18.4 原生 `pgvector 1.0.0` 与 `.NET` / EF Core 8 兼容探测已全部通过独立 DC 门禁（`CREATE EXTENSION vector` 成功、`extversion = 1.0.0`、相同向量精确余弦距离为 `0`、`4`/`1024` 维往返、精确余弦排序、EF Core 8 映射与 `<=>` SQL 翻译、HNSW 实际索引扫描查询均通过；仅测试项目引入 `Pgvector 0.3.2` 与 `Pgvector.EntityFrameworkCore 0.2.2`，生产项目依赖零改动）。详细设计约束见 [multiplayer/docs/phase6a-pgvector.md](multiplayer/docs/phase6a-pgvector.md)，测试执行命令见第 7.3 节。当前仍未创建任何 RAG 业务表或落地 RAG 业务逻辑。
+
+---
+
+## 4. 多人联机版：安装依赖、持久化配置与双终端启动
+
+### 4.1 安装依赖
+
+```powershell
+# 1. 还原并构建后端（在仓库根目录执行）
+# 注意：使用 .slnx 需要 .NET SDK >= 9.0.200（已实测 .NET SDK 10.0.302 + ASP.NET Core 8 Runtime）
+dotnet restore multiplayer/server/Trpg.Multiplayer.slnx
+dotnet build multiplayer/server/Trpg.Multiplayer.slnx --no-restore
+
+# 若机器仅安装 .NET 8 SDK（不支持 .slnx，且未在纯 8-only 环境实测），请改用显式 .csproj 命令：
+# dotnet restore multiplayer/server/src/Trpg.Multiplayer.Api/Trpg.Multiplayer.Api.csproj
+# dotnet build multiplayer/server/src/Trpg.Multiplayer.Api/Trpg.Multiplayer.Api.csproj --no-restore
+# dotnet restore multiplayer/server/tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj
+# dotnet build multiplayer/server/tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj --no-restore
+
+# 2. 按锁文件精确安装前端依赖（Vue 3.5.41 / Vite 8.2.1 / SignalR 10.0.11）
+Set-Location multiplayer/client
+npm ci
+```
+
+### 4.2 选择持久化模式（三选一，严格禁止混配）
+
+后端通过 `CampaignPersistence__*` 环境变量（对应 `CampaignPersistence` 配置节）决定检查点持久化后端。**任何 SQLite 与 PostgreSQL 配置混配都会被 fail-closed 拒绝启动**。
+
+- **模式 A：无持久化（默认）**
+  不设置任何 `CampaignPersistence__*` 环境变量时，服务端**自动禁用检查点持久化**（`GET /api/rooms/{roomId}/checkpoint` 返回 `enabled: false`），房间与游戏状态仅存进程内存，适合快速试玩。
+
+- **模式 B：SQLite 持久化（嵌入式，无需额外服务）**
+  服务不会在无配置时自动落盘；如需启用 SQLite，请显式指定一个本地绝对路径（如 `<data-dir>\trpg-campaigns.sqlite`），并确保未残留任何 PostgreSQL 变量：
+  ```powershell
+  Remove-Item Env:CampaignPersistence__PostgresConnectionString -ErrorAction SilentlyContinue
+  Remove-Item Env:CampaignPersistence__PostgresSchema -ErrorAction SilentlyContinue
+  Remove-Item Env:CampaignPersistence__CommandTimeoutSeconds -ErrorAction SilentlyContinue
+
+  $env:CampaignPersistence__Provider = "sqlite"   # 仅配置 DatabasePath 时可省略，默认按 SQLite 处理
+  $env:CampaignPersistence__DatabasePath = "<data-dir>\trpg-campaigns.sqlite"
+  $env:CampaignPersistence__BusyTimeoutMilliseconds = "5000"
+  $env:CampaignPersistence__MaxRetainedRevisionsPerCampaign = "8"
+  ```
+
+- **模式 C：PostgreSQL 18.4 持久化（显式 opt-in）**
+  必须先清理可能残留的 SQLite 环境变量，且使用已预先建好的专用非 `public` Schema：
+  ```powershell
+  Remove-Item Env:CampaignPersistence__DatabasePath -ErrorAction SilentlyContinue
+  Remove-Item Env:CampaignPersistence__BusyTimeoutMilliseconds -ErrorAction SilentlyContinue
+
+  $env:CampaignPersistence__Provider = "postgresql"
+  $env:CampaignPersistence__PostgresConnectionString = "Host=127.0.0.1;Port=<pg_port>;Database=<trpg_db>;Username=<app_user>;Password=<strong_password>"
+  $env:CampaignPersistence__PostgresSchema = "<trpg_schema>"
+  $env:CampaignPersistence__CommandTimeoutSeconds = "15"
+  $env:CampaignPersistence__MaxRetainedRevisionsPerCampaign = "8"
+  ```
+
+### 4.3 双终端启动与健康检查
+
+**终端 1 — 启动联机后端（显式绑定 `5000` 端口）**：
+
+```powershell
+Set-Location "<repo-root>\multiplayer\server"
+# 按第 4.2 节选择无配置 / SQLite / PostgreSQL 环境变量（仅选其一）
+dotnet run --project src/Trpg.Multiplayer.Api/Trpg.Multiplayer.Api.csproj --no-build --urls "http://127.0.0.1:5000"
+```
+
+**终端 2 — 启动前端开发服务器（对齐 `VITE_SERVER_ORIGIN` 到后端 `5000`）**：
+
+```powershell
+Set-Location "<repo-root>\multiplayer\client"
+$env:VITE_SERVER_ORIGIN = "http://127.0.0.1:5000"
+npm run dev
+```
+
+启动完成后：
+- 浏览器访问前端默认地址 `http://localhost:5173`（Vite 会自动将 `/api` 与 `/hubs` SignalR/WebSocket 请求代理到 `VITE_SERVER_ORIGIN`）。
+- 后端健康检查（预期返回 HTTP `200` 与 `{"status":"ok"}`）：
+  ```powershell
+  Invoke-RestMethod "http://127.0.0.1:5000/health"
+  ```
+
+---
+
+## 5. 局域网（LAN）朋友联机与安全边界
+
+- **局域网绑定方式**：
+  - 后端继续仅监听本机 `http://127.0.0.1:5000`（减少直接暴露后端端口）。
+  - 前端在 `multiplayer/client` 中设置 `$env:VITE_SERVER_ORIGIN = "http://127.0.0.1:5000"` 后，使用以下方式监听局域网接口（或在 Windows 防火墙仅对专用局域网放行 `5173` 端口）：
+    ```powershell
+    npm run dev -- --host 0.0.0.0 --port 5173
+    ```
+  - 同一局域网内的朋友通过浏览器访问 `http://<房主局域网IP>:5173`，使用邀请码加入房间即可。
+- **AI API Key 配置边界**：
+  - 采用 **Host Provided API / BYOK** 模式：仅由房主在网页房间 UI 中配置供应商、模型与 API Key；API Key 仅保存在服务端私有内存中，**不会写入数据库检查点、日志或广播给其他玩家**。普通朋友无需填写 API Key。
+- **安全与交付边界声明**：
+  - 当前阶段**仅适用于本机或受控局域网内熟人试玩**；**不宣称已具备公网暴露或生产级自托管部署能力**。
+  - 生产级反向代理、TLS/HTTPS 证书托管、静态打包发布与一键启动方案尚未正式交付（规划于 Phase 10）。请勿直接将 Vite 开发服务器或明文 HTTP 端口暴露至公网。
+
+---
+
+## 6. SQLite → PostgreSQL 离线迁移与停服备份/恢复
+
+完整不变量、错误码、回滚策略与限制详见专项手册：[multiplayer/docs/phase6a-migration.md](multiplayer/docs/phase6a-migration.md)（持久层设计与配置边界见 [multiplayer/docs/phase6a-1-postgresql.md](multiplayer/docs/phase6a-1-postgresql.md)）。
+
+### 6.1 SQLite → PostgreSQL 无损离线迁移步骤
+
+1. **停服与冻结写入窗口**：完全停止正在使用旧 SQLite 文件的联机服务端进程，确保无任何写入活动。
+2. **制作自包含离线备份**：通过 SQLite `VACUUM INTO '<backup-dir>\trpg-campaigns-offline.sqlite';` 导出独立副本，或在停服确认同目录**不存在** `-wal` / `-shm` / `-journal` 旁路文件后复制主 `.sqlite` 文件，并记录源备份 `Get-FileHash -Algorithm SHA256`。保留原 SQLite 文件作为回退兜底。
+3. **仅通过环境变量配置目标 PostgreSQL 专用空 Schema**（清理全部 SQLite 变量；CLI **严禁**从命令行接收连接串或密码）：
+   ```powershell
+   Set-Location "<repo-root>\multiplayer\server"
+   Remove-Item Env:CampaignPersistence__DatabasePath -ErrorAction SilentlyContinue
+   Remove-Item Env:CampaignPersistence__BusyTimeoutMilliseconds -ErrorAction SilentlyContinue
+
+   $env:CampaignPersistence__Provider = "postgresql"
+   $env:CampaignPersistence__PostgresConnectionString = "Host=127.0.0.1;Port=<pg_port>;Database=<trpg_db>;Username=<app_user>;Password=<strong_password>"
+   $env:CampaignPersistence__PostgresSchema = "<trpg_schema>"
+   $env:CampaignPersistence__CommandTimeoutSeconds = "30"
+   ```
+4. **依次执行预检、原子导入与只读复核**：
+   ```powershell
+   # 1) 干跑预检（严格只读，零写入）
+   dotnet run --project src/Trpg.Multiplayer.Api/Trpg.Multiplayer.Api.csproj -- migrate-checkpoints `
+     --source-backup "<backup-dir>\trpg-campaigns-offline.sqlite" `
+     --dry-run
+
+   # 2) 单事务原子导入 + 提交后独立仓库回读验证
+   dotnet run --project src/Trpg.Multiplayer.Api/Trpg.Multiplayer.Api.csproj -- migrate-checkpoints `
+     --source-backup "<backup-dir>\trpg-campaigns-offline.sqlite" `
+     --apply
+
+   # 3) 独立只读复核（比对源备份与目标 PG 清单 SHA-256）
+   dotnet run --project src/Trpg.Multiplayer.Api/Trpg.Multiplayer.Api.csproj -- migrate-checkpoints `
+     --source-backup "<backup-dir>\trpg-campaigns-offline.sqlite" `
+     --verify-only
+   ```
+   > 若切换后 PostgreSQL 已接受新的检查点写入或恢复 proof 轮换，**不可**简单切回旧 SQLite；详见 [multiplayer/docs/phase6a-migration.md](multiplayer/docs/phase6a-migration.md) 第 3.4 节。
+
+### 6.2 PostgreSQL 停服备份与恢复（`pg_dump` / `pg_restore`）
+
+执行备份或恢复前，同样先**停止服务端以冻结写入窗口**，仅通过 `PG*` 环境变量传递凭据：
+
+```powershell
+# 备份专用 Schema（custom 归档格式，不携带 owner/privileges）
+$env:PGHOST = "127.0.0.1"
+$env:PGPORT = "<pg_port>"
+$env:PGDATABASE = "<trpg_db>"
+$env:PGUSER = "<app_user>"
+$env:PGPASSWORD = "<strong_password>"
+
+& "<PG_BIN_DIR>\pg_dump.exe" `
+  --format=custom `
+  --schema="<trpg_schema>" `
+  --no-owner `
+  --no-privileges `
+  --file "<backup-dir>\<trpg_schema>.dump"
+
+# 恢复到全新独立目标库（单事务原子恢复，遇错即止，目标库内同名 Schema 须为空/不存在）
+$env:PGDATABASE = "<restore_db>"
+& "<PG_BIN_DIR>\pg_restore.exe" `
+  --no-owner `
+  --no-privileges `
+  --exit-on-error `
+  --single-transaction `
+  -d "<restore_db>" `
+  "<backup-dir>\<trpg_schema>.dump"
+
+Remove-Item Env:PGHOST, Env:PGPORT, Env:PGDATABASE, Env:PGUSER, Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+---
+
+## 7. 本地测试、门控验证与脱敏验收证据
+
+### 7.1 单人版构建与回归
+
+```powershell
+node build/build-single-html.js
+node build/verify-single-html.js
+node build/test-security-hardening.js
+```
+完整 37 项单人版回归脚本列表见 [.github/workflows/trpg-ci.yml](.github/workflows/trpg-ci.yml)（892 PASS / 0 FAIL）。
+
+### 7.2 联机前端（Vue 3 + Vitest）
+
+```powershell
+Set-Location "<repo-root>\multiplayer\client"
+npm ci
+npm test -- --run
+npm run build
+```
+
+### 7.3 联机后端（`net8.0`，含真实 PostgreSQL 与 `pgvector` 显式门控）
+
+> **SDK 说明**：下方使用 `Trpg.Multiplayer.slnx` 的命令需要 **`.NET SDK >= 9.0.200`**（已实测 **`.NET SDK 10.0.302` + ASP.NET Core 8 Runtime**）。若机器仅安装 `.NET 8 SDK`，请将 `.slnx` 替换为显式 `.csproj` 路径（`src/Trpg.Multiplayer.Api/Trpg.Multiplayer.Api.csproj` 与 `tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj`）；未在纯 `.NET 8 SDK` 环境实测。
+
+```powershell
+Set-Location "<repo-root>\multiplayer\server"
+
+# 1. 还原、构建与格式检查（.slnx 需 .NET SDK >= 9.0.200）
+dotnet restore Trpg.Multiplayer.slnx
+dotnet build Trpg.Multiplayer.slnx --no-restore
+dotnet format src/Trpg.Multiplayer.Api/Trpg.Multiplayer.Api.csproj --verify-no-changes
+dotnet format tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj --verify-no-changes
+
+# 2. 离线全量测试（未设置两个真实库环境变量时，21 项真实库用例将诚实 Skipped：17 项 PG 检查点 + 4 项 pgvector）
+Remove-Item Env:TRPG_TEST_POSTGRES_CONNECTION_STRING -ErrorAction SilentlyContinue
+Remove-Item Env:TRPG_TEST_PGVECTOR_CONNECTION_STRING -ErrorAction SilentlyContinue
+dotnet test tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj --no-build
+
+# 3. 真实 PostgreSQL 检查点持久化与迁移集成测试（必须指向独立隔离的环回非 5432 可丢弃测试库）
+$env:TRPG_TEST_POSTGRES_CONNECTION_STRING = "Host=127.0.0.1;Port=<isolated_non_5432_port>;Database=<disposable_test_db>;Username=<test_user>;Password=<test_pass>"
+dotnet test tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj --no-build --filter "FullyQualifiedName~Trpg.Multiplayer.Api.Tests.Persistence"
+Remove-Item Env:TRPG_TEST_POSTGRES_CONNECTION_STRING -ErrorAction SilentlyContinue
+
+# 4. 真实 pgvector 1.0.0 + EF Core 8 兼容探测测试（仅测试依赖 Pgvector 0.3.2 / Pgvector.EntityFrameworkCore 0.2.2）
+# 前置：须由管理员仅在独立环回（127.0.0.1 / localhost / ::1）、显式非 5432 端口的专用一次性非系统数据库中预先执行：
+#   CREATE EXTENSION vector;
+# 严禁指向 5432 默认服务或 postgres/template0/template1 系统库；测试代码绝不执行 CREATE/DROP EXTENSION，且仅自动清理自身 trpg_p6a_vec_<guid> schema。
+$env:TRPG_TEST_PGVECTOR_CONNECTION_STRING = "Host=127.0.0.1;Port=<isolated_non_5432_port>;Database=<disposable_pgvector_db>;Username=<test_user>;Password=<test_pass>"
+dotnet test tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj --no-build --filter "FullyQualifiedName~PgvectorCompatibilityProbeTests"
+Remove-Item Env:TRPG_TEST_PGVECTOR_CONNECTION_STRING -ErrorAction SilentlyContinue
+```
+
+> **全量真实持久层门控与清理说明**：
+> - 若需单次运行全部 `80` 项持久层测试（含 `17` 项真实 PG 检查点/迁移 + `4` 项真实 `pgvector` 探测，0 跳过），可同时设置 `TRPG_TEST_POSTGRES_CONNECTION_STRING` 与 `TRPG_TEST_PGVECTOR_CONNECTION_STRING`（均指向独立环回非 `5432` 一次性测试库，且向量目标库已由管理员预先启用 `vector` 扩展），执行 `dotnet test tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj --no-build --filter "FullyQualifiedName~Trpg.Multiplayer.Api.Tests.Persistence"`。
+> - 运行完成后，务必清理环境变量（`Remove-Item Env:TRPG_TEST_POSTGRES_CONNECTION_STRING, Env:TRPG_TEST_PGVECTOR_CONNECTION_STRING -ErrorAction SilentlyContinue`）并停止/删除临时隔离 PostgreSQL 集群目录，切勿留存测试凭据或触碰本机 `5432` 服务。
+
+### 7.4 真实浏览器 Phase 6A 端到端验收（SQLite → PG 迁移 + 双库备份恢复）
+
+详细前置与 15 项断言说明见 [multiplayer/browser-tests/phase6a/README.md](multiplayer/browser-tests/phase6a/README.md)。运行前须准备**两个独立隔离的可丢弃 PostgreSQL 18.4 测试库**（位于显式**非 `5432`** 环回端口，例如 `127.0.0.1:55432`，脚本会 fail-closed 拒绝 `5432` 与系统库，以保护本机既有 PostgreSQL 服务）：
+
+```powershell
+Set-Location "<repo-root>"
+
+$env:TRPG_PHASE6A_PG_PRIMARY_CONNECTION_STRING = "Host=127.0.0.1;Port=<isolated_port>;Database=<primary_test_db>;Username=<test_user>;Password=<test_pass>"
+$env:TRPG_PHASE6A_PG_RESTORE_CONNECTION_STRING = "Host=127.0.0.1;Port=<isolated_port>;Database=<restore_test_db>;Username=<test_user>;Password=<test_pass>"
+
+node multiplayer/browser-tests/phase6a/run-phase6a-acceptance.mjs `
+  --playwright-path "<test-tools-dir>/node_modules/playwright" `
+  --chrome-path "<CHROME_PATH>" `
+  --pg-bin-dir "<PG_BIN_DIR>"
+
+Remove-Item Env:TRPG_PHASE6A_PG_PRIMARY_CONNECTION_STRING -ErrorAction SilentlyContinue
+Remove-Item Env:TRPG_PHASE6A_PG_RESTORE_CONNECTION_STRING -ErrorAction SilentlyContinue
+```
+
+也可单独针对已填充专用 Schema 的主库与空恢复库运行 `pg_dump` / `pg_restore` 校验脚本（需先按上方方式设置 `TRPG_PHASE6A_PG_PRIMARY_CONNECTION_STRING` 与 `TRPG_PHASE6A_PG_RESTORE_CONNECTION_STRING` 环境变量）：
+
+```powershell
+node multiplayer/browser-tests/phase6a/verify-pg-backup-restore.mjs `
+  --schema "<dedicated_schema>" `
+  --pg-bin-dir "<PG_BIN_DIR>"
+```
+
+### 7.5 当前脱敏验收证据与边界
+
+- [reports/phase-6a-1-postgresql-acceptance.md](reports/phase-6a-1-postgresql-acceptance.md)：Phase 6A-1 PostgreSQL 18.4 兼容持久层门禁报告（基线 `de9fad9` → 提交 `207cb91`）。
+- [reports/phase-6a-migration-acceptance.md](reports/phase-6a-migration-acceptance.md)：Phase 6A SQLite → PostgreSQL 离线无损迁移门禁报告（基线 `207cb91` → 提交 `17fa71f`）。
+- [reports/phase-6a-browser-backup-acceptance.md](reports/phase-6a-browser-backup-acceptance.md)：Phase 6A 真实浏览器迁移与双库 `pg_dump`/`pg_restore` 验收报告（基线 `17fa71f` → 提交 `82eef76`）。
+- [reports/phase-6a-pgvector-acceptance.md](reports/phase-6a-pgvector-acceptance.md)：Phase 6A `pgvector 1.0.0` 与 `.NET` / EF Core 8 兼容探测最终门禁报告（基线 `82eef76` → 提交 `3563c39`）。
+
+已核实结果摘要与边界（基线 `3563c39`，独立 DC 门禁完成于 `2026-12-09`）：
+- **后端与 `pgvector` 门禁（`2026-12-09`，PID `49080`，exit `0`，耗时 `152.95s`）**：
+  - `restore` / `build` / `format` 全部通过；
+  - 离线全量测试 **`1146` 通过，`0` 失败，`21` 项真实库测试诚实跳过**（17 项 PG 检查点/迁移 + 4 项真实 `pgvector`）；
+  - 隔离真实持久层套件 **`80` 通过，`0` 失败，`0` 跳过**（覆盖全部 21 项真实库用例及重叠的离线持久层测试），**后端去重合计 `1167/1167` 项通过**；
+  - 新增 **`18`** 项向量探测用例（`14` 项连接串安全护栏单测 + `4` 项真实向量探测）：验证 PostgreSQL `18.4` + `pgvector 1.0.0` `CREATE EXTENSION` 成功、相同向量余弦距离精确为 `0`、`4`/`1024` 维参数往返、精确余弦排序、EF Core 8 映射与 `<=>` SQL 翻译、以及 HNSW 实际索引扫描查询；
+  - 官方源码 commit `5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc`，已安装原生 `vector.dll` SHA-256 `F925BD887A3A879E18D59DBE97B816E6922E1888C00C93EEA248A45E4AF8ECD2`；仅测试项目引入 `Pgvector 0.3.2` / `Pgvector.EntityFrameworkCore 0.2.2`，生产依赖与正常 SQLite/PostgreSQL 启动零改动。
+- **联机前端门禁（PID `11408`，exit `0`）**：Vitest **`177/177`** 通过 + 生产构建通过。
+- **浏览器端到端验收**：**`15/15` 断言全部通过**，零未捕获页面错误；全程使用确定性合成 AI 网关，未调用外部真实大模型。
+- **隔离、边界与交付状态**：本机既有 `5432` PostgreSQL 服务全程保持 `Running` 且未受影响，临时隔离集群已停止清理；所有迁移与恢复均基于合成离线样本，**尚未迁移任何真实在线战役数据**；**未实现任何 RAG 业务表、嵌入模型选型或 RAG 业务代码**。**Phase 6A 全部技术验收项已在 `3563c39` 全部通过（PASS），当前交付候选待父级评审、合入并推送（尚未推送至远程仓库）**；正式交付完成后下一步进入 **Phase 6B**；产品继续限定于固定朋友群体自托管，社区与真人 KP 暂缓，不宣称已具备公网/生产级部署能力。
+
+---
+
+## 8. Linux 环境参考（未实测）
+
+> **声明**：当前全部 Phase 6A 实测均在 **Windows x64** 完成，以下 Linux 说明仅作为标准通用参考，**尚未在本仓库完成实测验收**。
+
+- 安装对应发行版的 `git`、`.NET SDK >= 9.0.200`（如 `.NET SDK 10`）+ 受支持/最新补丁版 `ASP.NET Core 8 Runtime`（若仅安装 `.NET 8 SDK`，请改用显式 `.csproj` 命令替代 `.slnx`）、`Node.js 24` 与按需安装的 `PostgreSQL 18`（含 `psql` / `pg_dump` / `pg_restore`）。
+- 若后续需要准备 `pgvector 1.0.0`，可安装官方/PGDG 提供的 `postgresql-18-pgvector` 包，或在安装 `build-essential` 与 `postgresql-server-dev-18` 后从 tag `v1.0.0` 执行 `make && sudo make install`。
+- 环境变量将 PowerShell 的 `$env:KEY = "VALUE"` 替换为 `export KEY="VALUE"`，路径分隔符改为 `/`；其余 `dotnet`、`npm ci`、`migrate-checkpoints` 及 `pg_dump`/`pg_restore` 命令结构一致。
+
+---
+
 # TRPG AI 主持助手 v1.6.10
 
 一个无依赖、可直接双击打开的单人 TRPG AI 主持小游戏。唯一正式产品入口为 [outputs/trpg-dm-assistant.html](outputs/trpg-dm-assistant.html)，当前版本为 v1.6.10。

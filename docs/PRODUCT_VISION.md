@@ -168,33 +168,13 @@ AI KP MUST NOT：
 
 ## 7. Multiplayer 长期愿景
 
-Multiplayer 的长期目标，是让多名真人玩家加入同一个 Room：
+当前目标是固定朋友群体（初期建议 3–6 人）通过浏览器和邀请加入同一房间，由房主自托管，开展长期战役。
 
-```text
-Players
-  ↓
-Room
-  ↓
-One Canonical World State
-  ↓
-One Canonical AI KP Context
-  ↓
-Server Validation / Rules
-  ↓
-Shared Narrative
-```
+一个房间共享服务端权威世界和统一 KP 上下文；一个战役固定一个生成式 KP 模型及人格。模型负责主持决策、叙事和结构化提案，服务器执行确定性规则、事务校验和玩家专属投影。引入本地 RAG 和长期记忆，保持跨天/跨周剧情、NPC、线索连续性及秘密信息隔离。断线不等于离开游戏。
 
-关键体验不是“多人同时打开同一个页面”，而是：
+`FINAL DECISION`（2026-12-07）；实施顺序以 MULTIPLAYER_PLAN.md 为准。
 
-- 大家看到同一个可信世界；
-- 每个玩家有自己的身份与角色；
-- 一个动作只按规则结算一次；
-- 隐藏信息可以按玩家 projection 隔离；
-- AI KP 能理解多人行动，并在合适时机统一推进世界；
-- 战斗按确定的 Server rules 和 turn order 进行；
-- 网络断线不自动等于离开游戏。
-
-`FINAL DECISION`
+> **当前实施进度对齐（验收技术基线 `3563c39`，交付候选待合入与推送）**：Phase 5 已交付（`de9fad9`）；**Phase 6A 全部技术验收项已在基线 `3563c39` 全部通过（PASS）**——涵盖 PostgreSQL 18.4 检查点存储、SQLite 离线无损迁移、真实浏览器迁移与双库备份恢复（`15/15`，合成 AI）以及 Windows x64 原生 `pgvector 1.0.0` + `.NET`/EF Core 8 兼容探测（后端去重 `1167/1167`，前端 `177/177` + 构建通过，生产依赖零改动）。本机既有 `5432` 服务未受影响，尚未迁移真实在线战役，亦未落地任何 RAG 业务实现。当前交付候选待合入与远端推送（尚未推送至远程仓库），正式交付完成后下一步进入 **Phase 6B**（本地检索基础设施）；本地 RAG、长期记忆与面向朋友的一键自托管交付仍按后续阶段推进，社区、公开匹配与真人 KP 继续暂缓，当前不宣称已交付生产级公网自托管或 RAG 能力。今后任何新增环境依赖、端口、配置、安装与验证步骤须同步维护至根目录 `README.md`。
 
 ---
 
@@ -221,7 +201,7 @@ Host 创建 Room 时提供：
 
 `FINAL DECISION for initial Multiplayer`
 
-未来是否提供 Platform Provided AI 或其他付费模式，属于 `FUTURE`。
+平台 AI 与付费模式不纳入当前自用版本。战役固定生成式模型，切换仅允许房主明确迁移。
 
 ---
 
@@ -249,24 +229,11 @@ Server MAY：
 
 ---
 
-## 10. 公开房间与匹配
+## 10. 当前产品边界
 
-长期可能出现：
+社区、公开房间、陌生人匹配、好友、账号平台、真人 KP、模组市场、排行榜、平台 AI 计费、云存档及规模化部署不属于当前自用产品的交付范围。只保留必要的邀请、身份恢复、模组管理、私有远程访问与本地备份。不得预先为平台功能引入复杂抽象。
 
-- public rooms；
-- matchmaking；
-- scenario discovery；
-- accounts；
-- friends；
-- persistent profiles；
-- Platform Provided AI；
-- cloud saves；
-- billing modes；
-- human keeper mode。
-
-这些都属于 `FUTURE`。
-
-当前 Multiplayer Foundation MUST NOT 为这些功能引入大量未使用抽象。
+`FINAL DECISION`（2026-12-07）；未来有明确需求再重新评估。
 
 ---
 

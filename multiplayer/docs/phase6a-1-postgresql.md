@@ -1,5 +1,7 @@
 # Phase 6A-1 — PostgreSQL Checkpoint Persistence Compatibility
 
+> **状态更新说明（2026-12-09，已由基线 `3563c39` 验收结果替代）**：下文第 4–6 节中“尚未执行验证”、“未安装 `pgvector`”、“Phase 6A-2 仅设计未实现”等表述属于 Phase 6A-1 施工时的历史记录并予以原样保留。截至 `2026-12-09`，Phase 6A 全部技术验收项（6A-1 `207cb91`、离线迁移 CLI `17fa71f`、浏览器与双库备份恢复 `82eef76`、`pgvector 1.0.0` + `.NET`/EF Core 8 兼容探测 `3563c39`）均已通过独立 DC 门禁（后端去重 `1167/1167`、前端 `177/177` + 构建、浏览器 `15/15` 合成 AI），当前处于交付候选待合入/推送阶段；最新状态与环境依赖以根目录 [README.md](../../README.md)、[phase6a-migration.md](phase6a-migration.md)、[phase6a-pgvector.md](phase6a-pgvector.md) 及 `reports/phase-6a-*.md` 为准。
+
 ## 1. 目标与边界
 
 本切片面向“熟人固定小团自托管 AI KP”长期路线，在不破坏现有默认 SQLite 行为与既有 HTTP / SignalR / Wire 契约的前提下，为联机服务端提供**显式 opt-in 的 PostgreSQL 战役检查点持久化实现**：

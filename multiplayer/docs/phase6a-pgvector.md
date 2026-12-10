@@ -10,19 +10,20 @@
 
 ---
 
-## 2. 原生官方 `pgvector` 版本与安装步骤（待父级 DC 验证）
+## 2. 原生官方 `pgvector` 版本、构建安装与实机验证记录
 
-> **当前验证状态：待父级 DC 构建与实机验证。** 本文档不宣称原生扩展已完成安装或探测测试已通过。
+> **当前验证状态（2026-12-09，技术基线 `3563c39`）：全部 Phase 6A 技术验收已通过（PASS），当前交付候选待父级合入与推送（尚未推送至远程仓库）。** 详见最终脱敏门禁报告：[reports/phase-6a-pgvector-acceptance.md](../../reports/phase-6a-pgvector-acceptance.md)。
 
-### 2.1 锁定上游版本与构建方式
+### 2.1 锁定上游版本与实测构建产物
 
 - **上游仓库**：官方 `pgvector/pgvector`
 - **锁定版本**：`v1.0.0`
 - **锁定 Commit**：`5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc`
-- **构建工具链**：Windows x64 官方 MSVC x64 `nmake`（使用仓库自带 `Makefile.win`）
+- **构建工具链**：Windows x64 官方 MSVC x64 `nmake`（使用仓库自带 `Makefile.win`）+ Windows SDK `10.0.26100`
 - **目标数据库版本**：本机已验证的 PostgreSQL `18.4`（x64）
+- **已安装原生 `vector.dll` SHA-256**：`F925BD887A3A879E18D59DBE97B816E6922E1888C00C93EEA248A45E4AF8ECD2`
 
-### 2.2 计划安装与隔离 Provisioning 步骤（由父级 DC 执行）
+### 2.2 已执行的安装与隔离 Provisioning 约束（父级 DC 实测）
 
 1. 在 `x64 Native Tools Command Prompt for VS` 环境中，检出官方 `pgvector` commit `5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc`，设置 `PGROOT` 指向本机 PostgreSQL 18.4 安装根目录并执行官方 `nmake /F Makefile.win`。
 2. **仅安装缺失的扩展文件**：只向 PostgreSQL 18.4 的 `lib/` 与 `share/extension/` 复制当前缺失的 `pgvector` 扩展产物（如 `vector.dll`、`vector.control`、`vector--*.sql`），不覆盖既有二进制，不改动 PostgreSQL 全局配置（如 `postgresql.conf` / `pg_hba.conf`）。
@@ -42,7 +43,7 @@
 | `Pgvector` | `0.3.2` | 提供 `Pgvector.Vector` 与 `NpgsqlDataSourceBuilder.UseVector()`；适配 `Npgsql 8.0.9` |
 | `Pgvector.EntityFrameworkCore` | `0.2.2` | 官方文档指定的 EF Core 8 兼容线；适配 `Npgsql.EntityFrameworkCore.PostgreSQL 8.0.0` 与 `EF Core 8.0.10` |
 
-> 待父级 DC 联网 `dotnet restore` 实证传递依赖解析与无高危漏洞告警。
+> 已于 `2026-12-09` 由父级独立 DC 门禁完成联网 `dotnet restore` 与构建验证：依赖解析正常、零告警、`Trpg.Multiplayer.Api.csproj` 生产依赖与常规 SQLite/PostgreSQL 服务启动均零改动。
 
 ### 3.2 探测测试覆盖项与安全护栏
 
@@ -79,8 +80,17 @@ dotnet test tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj -
 # 3. 针对父级 DC 独立隔离的 PG 18.4 + pgvector 一次性测试库运行真实探测
 $env:TRPG_TEST_PGVECTOR_CONNECTION_STRING = "Host=127.0.0.1;Port=<non_5432_isolated_port>;Database=<disposable_pgvector_db>;Username=<test_user>;Password=<test_pass>"
 dotnet test tests/Trpg.Multiplayer.Api.Tests/Trpg.Multiplayer.Api.Tests.csproj --no-build --filter "FullyQualifiedName~PgvectorCompatibilityProbeTests"
-Remove-Item Env:TRPG_TEST_PGVECTOR_CONNECTION_STRING
+Remove-Item Env:TRPG_TEST_PGVECTOR_CONNECTION_STRING -ErrorAction SilentlyContinue
 ```
+
+### 3.5 实机独立 DC 验收结果（基线 `3563c39`，`2026-12-09`）
+
+- **后端与 `pgvector` 独立门禁**：`2026-12-09`，PID `49080`，exit `0`，耗时 `152.95s`（`restore` / `build` / `format` 全 PASS）。
+  - 离线全量回归：**`1146` 通过，`0` 失败，`21` 项真实库测试诚实跳过**（17 项 PG 检查点/迁移 + 4 项真实 `pgvector` 探测）。
+  - 隔离真实持久层套件：**`80` 通过，`0` 失败，`0` 跳过**（覆盖全部 21 项真实库用例与重叠的离线持久层单测）；**后端去重合计 `1167/1167` 通过**。
+  - 新增 **`18`** 项向量探测用例（`14` 项连接串安全护栏单测 + `4` 项真实向量探测）：验证独立隔离 PostgreSQL `18.4` 库中 `CREATE EXTENSION vector` 成功（`extversion = 1.0.0`）、相同向量精确余弦距离为 `0`、`vector(4)`/`vector(1024)` 往返与维度校验、精确余弦近邻排序、EF Core 8 映射与 `<=>` SQL 翻译、以及 HNSW（`vector_cosine_ops`）实际 `Index Scan` 查询。
+- **前端与浏览器基线**：独立前端门禁 PID `11408`（exit `0`）通过 **`177/177`** Vitest 单测与生产构建；Phase 6A 真实浏览器迁移与双库备份恢复验收已通过 **`15/15`** 断言（使用确定性合成 AI 网关，非真实外部大模型，见 [reports/phase-6a-browser-backup-acceptance.md](../../reports/phase-6a-browser-backup-acceptance.md)）。
+- **隔离与交付边界**：本机既有 `5432` PostgreSQL 服务全程保持 `Running` 且未受影响，临时隔离集群已停止清理；尚未迁移任何真实在线战役，亦未落地任何 RAG 业务表或嵌入模型代码。当前 `3563c39` 仅完成技术验收并处于 Phase 6A 交付候选待合入/推送状态（不宣称远端已推送）；待正式交付完成后再启动 Phase 6B。今后任何新增依赖、端口、配置或验证步骤须同步维护至根目录 [README.md](../../README.md)。
 
 ---
 

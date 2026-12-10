@@ -2,11 +2,24 @@
 
 ## Current Goal
 
-在 dedicated TRPG repository 中维护稳定 Single Player，并以小提交推进 Multiplayer Foundation。
+固定朋友群体自托管多人 AI KP 长线跑团。现有 Single Player 和服务端权威规则保留。Phase 5 已完成交付（`de9fad9`），**Phase 6A 全部技术验收项已在基线 `3563c39` 全部通过（PASS）**，当前处于交付候选待合入与推送阶段（尚未推送至远程仓库）；待 Phase 6A 正式交付（评审/合入/推送）完成后，下一步进入 [MULTIPLAYER_PLAN.md](MULTIPLAYER_PLAN.md) 的 **Phase 6B**（本地检索基础设施），并依次开展 Phase 6C 知识库、长期记忆、AI KP Agent、规则体验和未来朋友自托管交付。社区、真人 KP 和平台功能继续暂缓。
+
+## Latest delivery checkpoint (Phase 6A technical acceptance PASS at 3563c39; delivery candidate pending integration/push)
+
+- **Phase 5 已交付**：基线 `de9fad9`（此前 2026-12-07 的 5A `e1752e7` / 5B `3346fcd` 及后续 5C 验收已汇入交付基线；真实外部 LLM 质量与长程压测仍列为显式后续补齐项）。
+- **Phase 6A 全部技术验收已本地通过（基线 `3563c39`，`2026-12-09`）**：
+  - Phase 6A-1 PostgreSQL 18.4 检查点兼容持久层（`207cb91`，`reports/phase-6a-1-postgresql-acceptance.md`）；
+  - SQLite → PostgreSQL 离线只读无损迁移 CLI（`17fa71f`，`reports/phase-6a-migration-acceptance.md`）；
+  - 真实浏览器迁移与双库 `pg_dump`/`pg_restore` 恢复验收（`82eef76`，`reports/phase-6a-browser-backup-acceptance.md`，**15/15** 断言通过，使用确定性合成 AI 网关，非真实大模型，零未捕获页面错误）；
+  - `pgvector 1.0.0` 与 `.NET` / EF Core 8 测试侧兼容探测（`3563c39`，`reports/phase-6a-pgvector-acceptance.md`，`2026-12-09` 独立 DC 门禁 PID `49080` exit `0` 耗时 `152.95s`）：`restore`/`build`/`format` 全通过；离线后端 **`1146` 通过 / `21` 真实库跳过**；隔离真实持久层 **`80/80` 通过 / `0` 跳过**（含 `17` 项 PG 检查点/迁移 + `4` 项真实向量探测）；**后端去重 `1167/1167` 通过**；新增 `18` 项向量用例（`14` 连接串护栏 + `4` 真实探测：PG 18.4 `pgvector 1.0.0` `CREATE EXTENSION` 成功、同向量余弦距离精确 `0`、`4`/`1024` 维往返、精确余弦排序、EF Core 8 映射与 `<=>` 翻译、HNSW 实际索引扫描）；官方源码 commit `5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc`，原生 `vector.dll` SHA-256 `F925BD887A3A879E18D59DBE97B816E6922E1888C00C93EEA248A45E4AF8ECD2`；仅测试项目锁定 `Pgvector 0.3.2` / `Pgvector.EntityFrameworkCore 0.2.2`，生产依赖与正常 SQLite/PG 启动零改动。
+  - 联机前端独立门禁（PID `11408` exit `0`）：**`177/177`** Vitest 单测通过 + 生产构建通过。
+  - 保持 SQLite 可用；本机既有 `5432` PostgreSQL 服务全程保持 `Running` 且未受影响，临时隔离集群已停止清理；尚未迁移任何真实在线战役，亦未落地任何 RAG 业务表或嵌入模型；不宣称已具备生产级公网部署能力。
+- **交付与下一阶段边界**：当前分支/提交仅为 **Phase 6A 交付候选，待父级独立评审、合入并推送远端（尚未推送至远程仓库）**；正式交付完成后进入 **Phase 6B**（本地检索基础设施）。**后续强制规则**：任何新增环境依赖、监听端口、配置项/环境变量、安装步骤或门控验证命令，必须同步维护更新根目录 `README.md`。
+- 每次施工前重新核实当前分支、提交及测试报告；不得将历史 Phase 2H 记录作为当前施工指令。新路线及 ADR-026/027 优先于以下历史记录。
 
 ---
 
-## Current Phase
+## Historical Phase (2H baseline)
 
 Current verified phase (2026-09-09): Phase 2H Player Combat Intent Protocol implementation and post-fix aggregate validation complete at `827cd33c93c07cb39bd5df31dde867db5e26451b`.
 
@@ -122,7 +135,7 @@ ASP.NET Core + SignalR
 Server Authoritative
 ```
 
-Phase 1 Memory Only。
+Phase 1 Memory Only 为历史初始阶段决策；当前服务端默认无持久化，并已支持显式启用 SQLite 或 PostgreSQL 18.4 检查点持久化（详见根目录 `README.md` 与 `multiplayer/docs/phase6a-*.md`）。
 
 ---
 
@@ -177,7 +190,7 @@ Phase 1 Memory Only。
 
 ---
 
-## Current Task
+## Historical Task (Phase 2 records; not current dispatch)
 
 Phase 3B Shared Scene Progression & Cross-Scene Private Knowledge Retention (2026-12-01, candidate implemented on `delivery/phase-3b` from baseline `29b8a1deb658d82586b7ed0e9fc55697c9cd8d34`; **final integrated local gate passed**): extends canonical `InvestigationState` with an immutable two-node authored graph (`warehouse-office -> loading-bay` via public one-way exit `to-loading-bay`), preserving `search-desk` / `shipping-note` and adding `loading-bay` action `search-crates` (`spotHidden` `hard`, `0` bonus/penalty) with private clue `crate-marking` (`Crate Marking`). Retains all prior attempts across travel with unique `(PlayerId, ActionId)` / one attempt per player per scene, per-scene cap `16`, total cap `32`, and persistent room fault-marker blocking of future searches across travel/new revisions. Adds `IInternalInvestigationCoordinator.TravelAsync`, `POST /api/rooms/{roomId:guid}/game/investigation/travel` (strict 3-field `{ expectedGameRevision, characterId, exitId }`, 16 KiB bounded sync span parser, pre-body and inside-gate bearer/member auth, zero RNG/`LastCheck`/knowledge mutation, single `GameSnapshot` publication without `CheckResolved`, safe 400/409/500/503 recovery), optional trailing `AvailableExits` on viewer-filtered `InvestigationSnapshot`, cross-scene commit-ordered own clue aggregation, and Vue `travelInvestigation` UI with single-GET refresh and no auto-retry. Keeps strictly five `/game/combat/*` routes, legacy `POST /check`, Phase 3A search, Phase 2J/2K UI, and frozen Single Player assets untouched. Integrated local gate passed: server 805/805, client 77/77, both builds, format, and protected asset verification. See `reports/phase-3b-delivery.md`.
 
@@ -274,8 +287,8 @@ Task 8 delivery evidence confirms committed revision-ordered SignalR snapshots, 
 - Multiplayer snapshot schema name/version；
 - action batching timing；
 - future Sites frontend role；
-- DB/Redis 引入时点；
-- matchmaking/accounts/platform billing priority。
+- PostgreSQL 已选定 Phase 6A；Redis 不纳入当前路线；
+- matchmaking/accounts/platform billing 暂缓，不属于当前产品交付。
 
 ---
 
